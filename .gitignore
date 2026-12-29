@@ -1,0 +1,123 @@
+# ============================================================
+# Secrets, Credentials, Private & User-Specific Data
+# ============================================================
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*secret*
+*token*
+*credential*
+*.local.json
+*.local.toml
+*.local.ini
+*.local.yaml
+
+# Game saves, Steam user metadata, private profiles
+*.history
+*.sokoban_status
+*.menu_state
+steam_autocloud.vdf
+SavedGames/
+saves/
+profiles/
+
+# ============================================================
+# Build Artifacts & Compiled Binaries
+# ============================================================
+build/
+dist/
+out/
+bin/
+obj/
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.a
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.pch
+*.res
+*.cso
+*.dxil
+*.spv
+
+# ============================================================
+# Large Game Assets, Packages & Proprietary SDK Binaries
+# ============================================================
+*.package
+*.texture
+*.all_lightmap_data
+*.all_paint_data
+*.mesh_outlines
+*.bnk
+*.wem
+*.pak
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+third_party/bins/
+third_party/sdk/
+
+# ============================================================
+# Graphics Captures, Traces, Raw Benchmarks & Media Frames
+# ============================================================
+captures/
+runs/
+frames/
+dumps/
+tmp/
+logs/
+*.rdc
+*.wpix
+*.etl
+*.qdrep
+*.nsys-rep
+*.ncu-rep
+*.dmp
+*.log
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.tga
+*.dds
+*.exr
+*.hdr
+*.raw
+*.yuv
+*.mp4
+*.mkv
+*.avi
+*.webm
+*.wav
+
+# ============================================================
+# Python / Node / IDE / OS
+# ============================================================
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+node_modules/
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store
