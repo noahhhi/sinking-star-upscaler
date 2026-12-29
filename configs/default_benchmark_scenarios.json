@@ -1,0 +1,207 @@
+{
+  "name": "sinking_star_4k_optimization_and_upscaling_matrix",
+  "description": "Canonical 4K (3840x2160) performance & temporal upscaling benchmark presets for Order of the Sinking Star.",
+  "warmup_sec": 4.0,
+  "duration_sec": 15.0,
+  "baseline_preset": "native_4k_quality",
+  "presets": [
+    {
+      "id": "native_4k_quality",
+      "label": "Native 4K Quality (4x MSAA + FXAA)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality",
+        "render_w": 3840,
+        "render_h": 2160,
+        "msaa": true,
+        "enable_fxaa": true
+      },
+      "upscaler": {
+        "mode": "off"
+      }
+    },
+    {
+      "id": "opt_4k_native_tuned",
+      "label": "Optimized Native 4K (No MSAA, Half-Res Refl x2, Tuned Fog/Shadows)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality",
+        "render_w": 3840,
+        "render_h": 2160,
+        "msaa": false,
+        "enable_fxaa": true,
+        "reflection_width": 1920,
+        "reflection_height": 1080,
+        "reflection_count": 2,
+        "volumetric_fog_size": [160, 90, 96],
+        "shadow_size": 3072,
+        "evsm_size": 1024,
+        "shore_and_fft_size": 512
+      },
+      "upscaler": {
+        "mode": "off"
+      }
+    },
+    {
+      "id": "dlss_dlaa_4k_k",
+      "label": "DLSS 4.5 DLAA 4K (3840x2160, Preset K)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality",
+        "render_w": 3840,
+        "render_h": 2160,
+        "msaa": false,
+        "enable_fxaa": false
+      },
+      "upscaler": {
+        "mode": "dlss",
+        "render_w": 3840,
+        "render_h": 2160,
+        "dlss_preset": "K",
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "dlss_quality_4k_k",
+      "label": "DLSS 4.5 Quality (1440p -> 4K, Preset K)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality"
+      },
+      "upscaler": {
+        "mode": "dlss",
+        "render_w": 2560,
+        "render_h": 1440,
+        "dlss_preset": "K",
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "dlss_quality_4k_j",
+      "label": "DLSS 4.5 Quality (1440p -> 4K, Preset J)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality"
+      },
+      "upscaler": {
+        "mode": "dlss",
+        "render_w": 2560,
+        "render_h": 1440,
+        "dlss_preset": "J",
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "dlss_balanced_4k_k",
+      "label": "DLSS 4.5 Balanced (2227x1253 -> 4K, Preset K)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality"
+      },
+      "upscaler": {
+        "mode": "dlss",
+        "render_w": 2227,
+        "render_h": 1253,
+        "dlss_preset": "K",
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "dlss_performance_4k_m",
+      "label": "DLSS 4.5 Performance (1080p -> 4K, 2nd-Gen Transformer Preset M)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality"
+      },
+      "upscaler": {
+        "mode": "dlss",
+        "render_w": 1920,
+        "render_h": 1080,
+        "dlss_preset": "M",
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "dlss_opt_quality_4k_k",
+      "label": "Engine Opt + DLSS 4.5 Quality (1440p -> 4K, Preset K)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality",
+        "reflection_width": 1280,
+        "reflection_height": 720,
+        "reflection_count": 2,
+        "volumetric_fog_size": [160, 90, 96],
+        "shadow_size": 3072,
+        "evsm_size": 1024,
+        "shore_and_fft_size": 512
+      },
+      "upscaler": {
+        "mode": "dlss",
+        "render_w": 2560,
+        "render_h": 1440,
+        "dlss_preset": "K",
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "fsr4_quality_4k",
+      "label": "FSR 4.1.2 INT8 Quality (1440p -> 4K)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality"
+      },
+      "upscaler": {
+        "mode": "fsr4",
+        "render_w": 2560,
+        "render_h": 1440,
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    },
+    {
+      "id": "fsr31_quality_4k",
+      "label": "FSR 3.1.5 Quality (1440p -> 4K)",
+      "graphics": {
+        "clear_overrides": true,
+        "mode": "Quality"
+      },
+      "upscaler": {
+        "mode": "fsr31",
+        "render_w": 2560,
+        "render_h": 1440,
+        "jitter": true,
+        "mip_bias": "auto",
+        "dynamic_mv": true,
+        "use_engine_exposure": true,
+        "reset": true
+      }
+    }
+  ]
+}
