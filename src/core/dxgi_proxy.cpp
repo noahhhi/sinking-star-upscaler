@@ -134,6 +134,7 @@ using PfnCmdDrawInstanced = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,
 using PfnCmdDrawIndexedInstanced = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
 using PfnCmdDispatch = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
 using PfnCmdExecuteIndirect = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64);
+using PfnCmdClearRenderTargetView = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, const FLOAT[4], UINT, const D3D12_RECT*);
 
 PfnCreateSwapChainForHwnd      g_origCreateSwapChainForHwnd = nullptr;
 PfnPresent                     g_origPresent = nullptr;
@@ -154,6 +155,7 @@ struct CmdListOrigVtbl {
     PfnCmdSetGraphicsRoot32BitConstant   SetGraphicsRoot32BitConstant = nullptr;
     PfnCmdSetGraphicsRoot32BitConstants  SetGraphicsRoot32BitConstants = nullptr;
     PfnCmdExecuteIndirect                ExecuteIndirect = nullptr;
+    PfnCmdClearRenderTargetView          ClearRenderTargetView = nullptr;
 };
 std::unordered_map<void*, CmdListOrigVtbl> g_cmdVtblOrigs;
 CmdListOrigVtbl g_fallbackOpenCmdOrig = {};
@@ -221,12 +223,36 @@ void STDMETHODCALLTYPE Hook_DrawInstanced(ID3D12GraphicsCommandList* self, UINT 
             }
         } else if ((g_currentPsoInfo.tag == ss::ShaderTag::Fxaa || g_currentPsoInfo.tag == ss::ShaderTag::Blit) &&
                    ss::UpscalerManager::Instance().DidUpscaleThisFrame()) {
-            // Skip FXAA and bilinear blit when temporal upscaler already tonemapped directly to native 4K backbuffer!
+            // Skip FXAA and bilinear blit when temporal upscaler already tonemapped directly to native display backbuffer!
+            if (g_currentPsoInfo.tag == ss::ShaderTag::Blit) {
+                ss::UpscalerManager::Instance().MarkBlitSkipped();
+            }
             return;
         }
         ss::GpuProfiler::Instance().RecordDrawCall();
     }
     if (orig.DrawInstanced) orig.DrawInstanced(self, v, i, sv, si);
+}
+
+void STDMETHODCALLTYPE Hook_ClearRenderTargetView(
+    ID3D12GraphicsCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT rgba[4], UINT numRects, const D3D12_RECT* rects)
+{
+    // Older builds (e.g. Nov 2026) issue an all-zero backbuffer ClearRenderTargetView right between
+    // hdr_to_ldr and blit. Suppress that single pre-blit clear so it does not wipe our upscaled backbuffer!
+    if (!g_inUpscalerCall &&
+        ss::UpscalerManager::Instance().DidUpscaleThisFrame() &&
+        !ss::UpscalerManager::Instance().DidSkipBlitThisFrame() &&
+        numRects == 0 && rgba &&
+        rgba[0] == 0.0f && rgba[1] == 0.0f && rgba[2] == 0.0f && rgba[3] == 0.0f) {
+        static bool s_loggedSuppress = false;
+        if (!s_loggedSuppress) {
+            SS_LOG_INFO("Suppressed pre-Blit backbuffer ClearRenderTargetView(0,0,0,0) after native upscaled HdrToLdr");
+            s_loggedSuppress = true;
+        }
+        return;
+    }
+    auto orig = LookupCmdOrig(self);
+    if (orig.ClearRenderTargetView) orig.ClearRenderTargetView(self, rtv, rgba, numRects, rects);
 }
 
 void STDMETHODCALLTYPE Hook_DrawIndexedInstanced(ID3D12GraphicsCommandList* self, UINT idx, UINT inst, UINT si, INT bv, UINT sinst) {
@@ -414,6 +440,7 @@ void HookCommandList(ID3D12GraphicsCommandList* cmdList) {
     hookSlot(32, reinterpret_cast<void*>(&Hook_SetGraphicsRootDescriptorTable), orig.SetGraphicsRootDescriptorTable, g_fallbackOpenCmdOrig.SetGraphicsRootDescriptorTable);
     hookSlot(34, reinterpret_cast<void*>(&Hook_SetGraphicsRoot32BitConstant), orig.SetGraphicsRoot32BitConstant, g_fallbackOpenCmdOrig.SetGraphicsRoot32BitConstant);
     hookSlot(36, reinterpret_cast<void*>(&Hook_SetGraphicsRoot32BitConstants), orig.SetGraphicsRoot32BitConstants, g_fallbackOpenCmdOrig.SetGraphicsRoot32BitConstants);
+    hookSlot(48, reinterpret_cast<void*>(&Hook_ClearRenderTargetView), orig.ClearRenderTargetView, g_fallbackOpenCmdOrig.ClearRenderTargetView);
     hookSlot(59, reinterpret_cast<void*>(&Hook_ExecuteIndirect), orig.ExecuteIndirect, g_fallbackOpenCmdOrig.ExecuteIndirect);
     {
         std::lock_guard<std::mutex> lock(g_d3dMtx);
@@ -421,6 +448,57 @@ void HookCommandList(ID3D12GraphicsCommandList* cmdList) {
     }
     SS_LOG_INFO("Hooked ID3D12GraphicsCommandList vtable=%p via cmdList=%p (origDraw=%p, origPSO=%p, origHeaps=%p)",
         vtbl, (void*)cmdList, (void*)orig.DrawInstanced, (void*)orig.SetPipelineState, (void*)orig.SetDescriptorHeaps);
+}
+
+// Compile-invariant DXBC PSV0 resource-binding classifier (fallback if a Steam update recompiles shaders)
+struct Psv0Bind { uint32_t type, space, lo, hi; };
+
+static bool ExtractPsv0Binds(const void* bytecode, SIZE_T len, std::vector<Psv0Bind>& out) {
+    out.clear();
+    if (!bytecode || len < 36) return false;
+    const auto* b = static_cast<const uint8_t*>(bytecode);
+    if (std::memcmp(b, "DXBC", 4) != 0) return false;
+    uint32_t chunkCount = 0;
+    std::memcpy(&chunkCount, b + 28, 4);
+    if (chunkCount == 0 || chunkCount > 64 || 32 + chunkCount * 4 > len) return false;
+
+    for (uint32_t i = 0; i < chunkCount; ++i) {
+        uint32_t off = 0;
+        std::memcpy(&off, b + 32 + i * 4, 4);
+        if (off + 8 > len) continue;
+        if (std::memcmp(b + off, "PSV0", 4) != 0) continue;
+        uint32_t csz = 0;
+        std::memcpy(&csz, b + off + 4, 4);
+        if (csz < 36 || off + 8 + csz > len) return false;
+        const uint8_t* c = b + off + 8;
+        uint32_t rtSz = 0;
+        std::memcpy(&rtSz, c, 4);
+        size_t pos = 4 + rtSz;
+        if (pos + 8 > csz) return false;
+        uint32_t resCnt = 0, bindSz = 0;
+        std::memcpy(&resCnt, c + pos, 4); pos += 4;
+        if (resCnt == 0) return true;
+        std::memcpy(&bindSz, c + pos, 4); pos += 4;
+        if (bindSz < 16 || resCnt > 128) return false;
+        for (uint32_t r = 0; r < resCnt && pos + 16 <= csz; ++r) {
+            Psv0Bind pb = {};
+            std::memcpy(&pb.type,  c + pos,      4);
+            std::memcpy(&pb.space, c + pos + 4,  4);
+            std::memcpy(&pb.lo,    c + pos + 8,  4);
+            std::memcpy(&pb.hi,    c + pos + 12, 4);
+            out.push_back(pb);
+            pos += bindSz;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool HasBind(const std::vector<Psv0Bind>& v, uint32_t type, uint32_t space, uint32_t reg) {
+    for (const auto& x : v) {
+        if (x.type == type && x.space == space && x.lo == reg && x.hi == reg) return true;
+    }
+    return false;
 }
 
 HRESULT STDMETHODCALLTYPE Hook_CreateGraphicsPipelineState(
@@ -444,25 +522,41 @@ HRESULT STDMETHODCALLTYPE Hook_CreateGraphicsPipelineState(
                        pDesc->RTVFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
                        !pDesc->DepthStencilState.DepthEnable &&
                        pDesc->InputLayout.NumElements == 0) {
-                // Version-agnostic fallback if a future Steam update recompiles hdr_to_ldr / fxaa / blit!
-                const char* bc = reinterpret_cast<const char*>(pDesc->PS.pShaderBytecode);
-                size_t bsz = pDesc->PS.BytecodeLength;
-                auto hasNeedle = [&](const char* needle) -> bool {
-                    size_t n = std::strlen(needle);
-                    if (n == 0 || bsz < n) return false;
-                    for (size_t i = 0; i + n <= bsz; ++i) {
-                        if (bc[i] == needle[0] && std::memcmp(bc + i, needle, n) == 0) return true;
+                // Compile- and register-shift-invariant DXBC PSV0 resource-binding fallback
+                // (survives both Steam shader recompiles AND global texture slot shifts e.g. t55/56 -> t56/57 -> t58/59!)
+                // PSV0 types: 1=Sampler, 2=CBV, 3=SRVTyped, 8=UAVStructured
+                std::vector<Psv0Bind> binds;
+                if (ExtractPsv0Binds(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, binds)) {
+                    uint32_t highSrvs[4] = {};
+                    size_t highSrvCount = 0;
+                    for (const auto& b : binds) {
+                        if (b.type == 3 && b.space == 0 && b.lo == b.hi && b.lo >= 40 && highSrvCount < 4) {
+                            highSrvs[highSrvCount++] = b.lo;
+                        }
                     }
-                    return false;
-                };
-                if (hasNeedle("bloom_intensity") || hasNeedle("scotopic_vision") || hasNeedle("tone_mapper")) {
-                    info.bucket = ss::PassBucket::HdrToLdr;
-                    info.tag = ss::ShaderTag::HdrToLdr;
-                    SS_LOG_INFO("Fallback-tagged HdrToLdr PSO=%p (hash=0x%016llx)", *ppPSO, (unsigned long long)h);
-                } else if (hasNeedle("fxaa") || hasNeedle("FXAA")) {
-                    info.bucket = ss::PassBucket::FXAA;
-                    info.tag = ss::ShaderTag::Fxaa;
-                    SS_LOG_INFO("Fallback-tagged Fxaa PSO=%p (hash=0x%016llx)", *ppPSO, (unsigned long long)h);
+                    bool hasConsecutiveHighSrvs = (highSrvCount == 2) &&
+                        ((highSrvs[0] + 1 == highSrvs[1]) || (highSrvs[1] + 1 == highSrvs[0]));
+
+                    if (binds.size() == 5 &&
+                        HasBind(binds, 2, 0, 2) && HasBind(binds, 2, 0, 3) &&
+                        HasBind(binds, 1, 0, 6) && hasConsecutiveHighSrvs) {
+                        info.bucket = ss::PassBucket::HdrToLdr;
+                        info.tag = ss::ShaderTag::HdrToLdr;
+                        uint32_t tMin = std::min(highSrvs[0], highSrvs[1]);
+                        SS_LOG_INFO("PSV0-fallback tagged HdrToLdr PSO=%p (t%u/t%u, hash=0x%016llx)",
+                            *ppPSO, tMin, tMin + 1, (unsigned long long)h);
+                    } else if (binds.size() == 3 &&
+                               HasBind(binds, 2, 0, 0) && HasBind(binds, 1, 0, 6) && HasBind(binds, 3, 0, 0)) {
+                        info.bucket = ss::PassBucket::FXAA;
+                        info.tag = ss::ShaderTag::Fxaa;
+                        SS_LOG_INFO("PSV0-fallback tagged Fxaa PSO=%p (hash=0x%016llx)", *ppPSO, (unsigned long long)h);
+                    } else if (binds.size() == 2 &&
+                               !pDesc->BlendState.RenderTarget[0].BlendEnable &&
+                               HasBind(binds, 1, 0, 6) && HasBind(binds, 3, 0, 0)) {
+                        info.bucket = ss::PassBucket::Blit;
+                        info.tag = ss::ShaderTag::Blit;
+                        SS_LOG_INFO("PSV0-fallback tagged Blit PSO=%p (hash=0x%016llx)", *ppPSO, (unsigned long long)h);
+                    }
                 }
             } else if (pDesc->NumRenderTargets == 0 && pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
                 info.bucket = ss::PassBucket::DepthPrePass;
@@ -492,6 +586,31 @@ HRESULT STDMETHODCALLTYPE Hook_CreateComputePipelineState(
                 info.tag = entry->tag;
                 std::lock_guard<std::mutex> lock(g_d3dMtx);
                 g_psoMap[static_cast<ID3D12PipelineState*>(*ppPSO)] = info;
+            } else {
+                // Register-shift-invariant PSV0 fallback for histogram_build CS (pre-water HDR capture trigger)
+                std::vector<Psv0Bind> binds;
+                if (ExtractPsv0Binds(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, binds) &&
+                    binds.size() == 4 &&
+                    HasBind(binds, 2, 0, 1) && HasBind(binds, 2, 0, 3) && HasBind(binds, 8, 0, 0)) {
+                    uint32_t highSrv = 0;
+                    size_t highSrvCount = 0;
+                    for (const auto& b : binds) {
+                        if (b.type == 3 && b.space == 0 && b.lo == b.hi && b.lo >= 40) {
+                            highSrv = b.lo;
+                            ++highSrvCount;
+                        }
+                    }
+                    if (highSrvCount == 1) {
+                        PsoInfo info = {};
+                        info.is_compute = true;
+                        info.bucket = ss::PassBucket::Resolve;
+                        info.tag = ss::ShaderTag::Histogram;
+                        std::lock_guard<std::mutex> lock(g_d3dMtx);
+                        g_psoMap[static_cast<ID3D12PipelineState*>(*ppPSO)] = info;
+                        SS_LOG_INFO("PSV0-fallback tagged Histogram CS PSO=%p (t%u, hash=0x%016llx)",
+                            *ppPSO, highSrv, (unsigned long long)h);
+                    }
+                }
             }
         }
     }

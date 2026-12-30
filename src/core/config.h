@@ -40,6 +40,7 @@ struct GraphicsOverrides {
 
 struct UpscalerConfig {
     UpscalerBackend backend = UpscalerBackend::Off;
+    std::string quality_tier = "quality"; // "native", "ultra_quality", "quality", "balanced", "performance"
     int32_t render_w = 0; // 0 = follow engine native
     int32_t render_h = 0;
     std::string dlss_preset = "K"; // "J", "K", "L", "M", "latest"

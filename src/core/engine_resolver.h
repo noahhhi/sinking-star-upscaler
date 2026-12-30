@@ -14,9 +14,32 @@
 
 namespace ss {
 
+struct GraphicsSettingsLayout {
+    int32_t mode = 0x00;
+    int32_t ocean_count = 0x08;
+    int32_t volumetric_fog_size = 0x10;
+    int32_t reflection_width = 0x20;
+    int32_t reflection_height = 0x28;
+    int32_t reflection_count = 0x30;
+    int32_t omni_shadow_resolution = 0x38;
+    int32_t spot_shadow_resolution = 0x40;
+    int32_t soft_shadows = 0x48;
+    int32_t msaa = 0x49;
+    int32_t evsm_size = 0x4c;
+    int32_t shadow_size = 0x50;
+    int32_t shore_and_fft_size = 0x54;
+    int32_t shore_dilate_radius = -1; // -1 if absent in older build
+    int32_t enable_ao = 0x5c;
+    int32_t enable_local_shadows = 0x5d;
+    int32_t enable_bloom = 0x5e;
+    int32_t enable_fxaa = 0x5f;
+    bool    reflected = false;
+};
+
 struct ResolvedOffsets {
     bool        resolved = false;
     bool        core_ready = false;
+    bool        menu_ready = false;
     uint32_t    pe_timestamp = 0;
     std::string mode = "uninitialized"; // "exact_27506648" | "dynamic_aob_xref" | "fallback_passthrough"
 
@@ -30,6 +53,17 @@ struct ResolvedOffsets {
     // Optional automation/telemetry functions
     uintptr_t fn_evaluate_camera_pose      = 0;
     uintptr_t fn_load_level_wrapper        = 0;
+
+    // Native Graphics Menu integration (100% dynamically resolved via "menu_msaa_mode_%")
+    uintptr_t fn_array_add_menu_item       = 0;
+    uintptr_t fn_handle_menu_left_right    = 0;
+    uintptr_t fn_handle_menu_up_down       = 0;
+    uintptr_t fn_handle_menu_confirm       = 0;
+    uintptr_t current_menu_page            = 0;
+    uintptr_t gfx_selected_id              = 0;
+    uintptr_t gfx_visible_mask             = 0;
+    uintptr_t ui_language                  = 0; // uint16_t: 0=EN, 9=ZH-TW, 10=ZH-CN
+    int64_t   gfx_page_id                  = 1;
 
     // Core globals
     uintptr_t active_graphics_settings     = 0;
@@ -57,6 +91,10 @@ struct ResolvedOffsets {
     uintptr_t frame_index                  = 0;
     uintptr_t scene_luminance              = 0;
     uintptr_t main_window_ptr              = 0;
+
+    // Dynamically reflected struct layouts (populated via Jai Type_Info_Struct!)
+    GraphicsSettingsLayout gs_layout;
+    int32_t d3d_cmdlist_offset = 0x20;
 };
 
 inline ResolvedOffsets& Offsets() {
@@ -77,6 +115,8 @@ namespace detail {
 struct PeView {
     const uint8_t* base = nullptr;
     uint32_t pe_timestamp = 0;
+    uintptr_t preferred_image_base = 0;
+    uintptr_t image_size = 0;
 
     uintptr_t text_va = 0, text_sz = 0;
     uintptr_t rdata_va = 0, rdata_sz = 0;
@@ -95,6 +135,8 @@ struct PeView {
         auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
         if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
         pe_timestamp = nt->FileHeader.TimeDateStamp;
+        preferred_image_base = static_cast<uintptr_t>(nt->OptionalHeader.ImageBase);
+        image_size = static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
 
         auto* sec = IMAGE_FIRST_SECTION(nt);
         for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
@@ -131,6 +173,77 @@ struct PeView {
 
     bool IsInData(uintptr_t rva) const {
         return rva >= data_va && rva < data_va + data_sz;
+    }
+
+    bool IsInRdata(uintptr_t rva) const {
+        return rva >= rdata_va && rva < rdata_va + rdata_sz;
+    }
+
+    // Converts a 64-bit pointer embedded inside .rdata (relocated at runtime OR preferred base offline) to RVA
+    bool PtrToRva(uint64_t ptr, uintptr_t& outRva) const {
+        uintptr_t liveBase = reinterpret_cast<uintptr_t>(base);
+        if (ptr >= liveBase && ptr < liveBase + image_size) {
+            outRva = static_cast<uintptr_t>(ptr - liveBase);
+            return true;
+        }
+        if (preferred_image_base && ptr >= preferred_image_base && ptr < preferred_image_base + image_size) {
+            outRva = static_cast<uintptr_t>(ptr - preferred_image_base);
+            return true;
+        }
+        return false;
+    }
+
+    // Generic Jai Type_Info_Struct reflection: reads exact member byte offsets directly from the binary!
+    // Jai Type_Info_Struct layout: +0x00 tag(u32==7), +0x08 runtime_size(s64), +0x10 name(JaiString),
+    // +0x40 members.count(s64), +0x48 members.data(*Member, 64-byte stride: {JaiString name, Type_Info*, s64 offset}).
+    bool ReflectJaiStruct(const char* structName, std::vector<std::pair<std::string, int32_t>>& outFields) const {
+        outFields.clear();
+        size_t nlen = std::strlen(structName);
+        if (nlen == 0 || rdata_sz < 0x60) return false;
+
+        // Scan 8-byte-aligned positions in .rdata for Type_Info_Struct matching structName
+        for (uintptr_t rva = rdata_va; rva + 0x50 <= rdata_va + rdata_sz; rva += 8) {
+            uint32_t tagLo = 0;
+            std::memcpy(&tagLo, base + rva, 4);
+            if (tagLo != 7u) continue; // Type_Info_Tag.STRUCT == 7
+
+            int64_t nameCnt = 0;
+            uint64_t namePtr = 0;
+            std::memcpy(&nameCnt, base + rva + 0x10, 8);
+            if (static_cast<size_t>(nameCnt) != nlen) continue;
+            std::memcpy(&namePtr, base + rva + 0x18, 8);
+
+            uintptr_t nameRva = 0;
+            if (!PtrToRva(namePtr, nameRva) || nameRva + nlen > image_size) continue;
+            if (std::memcmp(base + nameRva, structName, nlen) != 0) continue;
+
+            int64_t memCnt = 0;
+            uint64_t memPtr = 0;
+            std::memcpy(&memCnt, base + rva + 0x40, 8);
+            std::memcpy(&memPtr, base + rva + 0x48, 8);
+            if (memCnt <= 0 || memCnt > 256) continue;
+
+            uintptr_t memRva = 0;
+            if (!PtrToRva(memPtr, memRva) || memRva + static_cast<size_t>(memCnt) * 64 > image_size) continue;
+
+            for (int64_t i = 0; i < memCnt; ++i) {
+                uintptr_t m = memRva + static_cast<size_t>(i) * 64;
+                int64_t fCnt = 0, fOff = 0;
+                uint64_t fPtr = 0;
+                std::memcpy(&fCnt, base + m + 0x00, 8);
+                std::memcpy(&fPtr, base + m + 0x08, 8);
+                std::memcpy(&fOff, base + m + 0x18, 8);
+                uintptr_t fRva = 0;
+                if (fCnt > 0 && fCnt <= 128 && fOff >= 0 && fOff < 0x100000 &&
+                    PtrToRva(fPtr, fRva) && fRva + static_cast<size_t>(fCnt) <= image_size) {
+                    outFields.emplace_back(
+                        std::string(reinterpret_cast<const char*>(base + fRva), static_cast<size_t>(fCnt)),
+                        static_cast<int32_t>(fOff));
+                }
+            }
+            if (!outFields.empty()) return true;
+        }
+        return false;
     }
 
     bool FindFuncBounds(uintptr_t rva, uintptr_t& outBegin, uintptr_t& outEnd) const {
@@ -244,6 +357,223 @@ struct PeView {
 
 } // namespace detail
 
+inline void ResolveJaiReflectionAndMenu(const detail::PeView& pe, ResolvedOffsets& o) {
+    // A. Generic Jai Type_Info_Struct reflection for Graphics_Settings (zero hardcoded field offsets!)
+    std::vector<std::pair<std::string, int32_t>> gsFields;
+    if (pe.ReflectJaiStruct("Graphics_Settings", gsFields)) {
+        o.gs_layout.shore_dilate_radius = -1;
+        for (const auto& [name, off] : gsFields) {
+            if      (name == "mode")                   o.gs_layout.mode = off;
+            else if (name == "ocean_count")            o.gs_layout.ocean_count = off;
+            else if (name == "volumetric_fog_size")    o.gs_layout.volumetric_fog_size = off;
+            else if (name == "reflection_width")       o.gs_layout.reflection_width = off;
+            else if (name == "reflection_height")      o.gs_layout.reflection_height = off;
+            else if (name == "reflection_count")       o.gs_layout.reflection_count = off;
+            else if (name == "omni_shadow_resolution") o.gs_layout.omni_shadow_resolution = off;
+            else if (name == "spot_shadow_resolution") o.gs_layout.spot_shadow_resolution = off;
+            else if (name == "soft_shadows")           o.gs_layout.soft_shadows = off;
+            else if (name == "msaa")                   o.gs_layout.msaa = off;
+            else if (name == "evsm_size")              o.gs_layout.evsm_size = off;
+            else if (name == "shadow_size")            o.gs_layout.shadow_size = off;
+            else if (name == "shore_and_fft_size")     o.gs_layout.shore_and_fft_size = off;
+            else if (name == "shore_dilate_radius")    o.gs_layout.shore_dilate_radius = off;
+            else if (name == "enable_ao")              o.gs_layout.enable_ao = off;
+            else if (name == "enable_local_shadows")   o.gs_layout.enable_local_shadows = off;
+            else if (name == "enable_bloom")           o.gs_layout.enable_bloom = off;
+            else if (name == "enable_fxaa")            o.gs_layout.enable_fxaa = off;
+        }
+        o.gs_layout.reflected = true;
+        SS_LOG_INFO("EngineResolver(JaiRTTI): Graphics_Settings reflected (%zu fields): msaa=+0x%x enable_ao=+0x%x enable_fxaa=+0x%x",
+            gsFields.size(), o.gs_layout.msaa, o.gs_layout.enable_ao, o.gs_layout.enable_fxaa);
+    }
+
+    std::vector<std::pair<std::string, int32_t>> d3dFields;
+    if (pe.ReflectJaiStruct("Render_Context_D3D", d3dFields)) {
+        for (const auto& [name, off] : d3dFields) {
+            if (name == "command_list_allocation") {
+                o.d3d_cmdlist_offset = off;
+                break;
+            }
+        }
+    }
+
+    // B. Generic Native Graphics Menu Resolver (anchored solely to .rdata string "menu_msaa_mode_%")
+    auto msaaHits = pe.FindStringXrefs("menu_msaa_mode_%");
+    if (msaaHits.empty()) return;
+    uintptr_t msaaXref = msaaHits[0];
+    uintptr_t dmB = 0, dmE = 0;
+    if (!pe.FindFuncBounds(msaaXref, dmB, dmE)) return;
+
+    // 1. Scan backwards <=0x40 bytes for menu_msaa_mode (48 8B 05) and gfx_visible_mask (8B 05)
+    uintptr_t backStart = (msaaXref > dmB + 0x40) ? (msaaXref - 0x40) : dmB;
+    for (uintptr_t rva = backStart; rva + 7 <= msaaXref; ++rva) {
+        if (pe.base[rva] == 0x48 && pe.base[rva + 1] == 0x8B && pe.base[rva + 2] == 0x05) {
+            int32_t disp = 0;
+            std::memcpy(&disp, pe.base + rva + 3, 4);
+            uintptr_t tgt = rva + 7 + static_cast<intptr_t>(disp);
+            if (pe.IsInData(tgt)) o.menu_msaa_mode = tgt;
+        } else if (pe.base[rva] == 0x8B && pe.base[rva + 1] == 0x05 &&
+                   (rva == 0 || (pe.base[rva - 1] != 0x48 && pe.base[rva - 1] != 0x4C && pe.base[rva - 1] != 0x44))) {
+            int32_t disp = 0;
+            std::memcpy(&disp, pe.base + rva + 2, 4);
+            uintptr_t tgt = rva + 6 + static_cast<intptr_t>(disp);
+            if (pe.IsInData(tgt)) o.gfx_visible_mask = tgt;
+        }
+    }
+
+    // 2. Scan forwards from msaaXref for `mov dword [rsp+disp32], 5` (C7 84 24 xx xx xx xx 05 00 00 00)
+    //    followed by `call array_add_menu_item` and `mov r9d/eax, [rip+gfx_selected_id]`
+    uintptr_t fwdEnd = std::min<uintptr_t>(dmE, msaaXref + 0x480);
+    for (uintptr_t rva = msaaXref + 0x120; rva + 16 <= fwdEnd; ++rva) {
+        if (pe.base[rva] == 0xC7 && pe.base[rva + 1] == 0x84 && pe.base[rva + 2] == 0x24 &&
+            pe.base[rva + 7] == 0x05 && pe.base[rva + 8] == 0x00 && pe.base[rva + 9] == 0x00 && pe.base[rva + 10] == 0x00) {
+            for (uintptr_t r2 = rva + 11; r2 + 12 <= std::min<uintptr_t>(fwdEnd, rva + 0x60); ++r2) {
+                if (pe.base[r2] == 0xE8) {
+                    int32_t rel = 0;
+                    std::memcpy(&rel, pe.base + r2 + 1, 4);
+                    uintptr_t tgt = r2 + 5 + static_cast<intptr_t>(rel);
+                    if (pe.fn_starts.count(static_cast<uint32_t>(tgt))) {
+                        o.fn_array_add_menu_item = tgt;
+                        uintptr_t r3 = r2 + 5;
+                        if (pe.base[r3] == 0x44 && pe.base[r3 + 1] == 0x8B && pe.base[r3 + 2] == 0x0D) {
+                            int32_t disp = 0;
+                            std::memcpy(&disp, pe.base + r3 + 3, 4);
+                            uintptr_t sel = r3 + 7 + static_cast<intptr_t>(disp);
+                            if (pe.IsInData(sel)) o.gfx_selected_id = sel;
+                        } else if (pe.base[r3] == 0x8B && pe.base[r3 + 1] == 0x05) {
+                            int32_t disp = 0;
+                            std::memcpy(&disp, pe.base + r3 + 2, 4);
+                            uintptr_t sel = r3 + 6 + static_cast<intptr_t>(disp);
+                            if (pe.IsInData(sel)) o.gfx_selected_id = sel;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (o.fn_array_add_menu_item) break;
+        }
+    }
+
+    if (!o.fn_array_add_menu_item || !o.gfx_selected_id || !o.gfx_visible_mask || !o.menu_msaa_mode) {
+        return;
+    }
+
+    // 3. Find all functions (other than draw_menus) referencing gfx_selected_id
+    std::vector<std::pair<uintptr_t, uintptr_t>> selFuncs;
+    std::unordered_set<uintptr_t> seenFns;
+    uintptr_t textEnd = pe.text_va + pe.text_sz;
+    for (uintptr_t rva = pe.text_va; rva + 7 <= textEnd; ++rva) {
+        uint8_t b0 = pe.base[rva], b1 = pe.base[rva + 1], b2 = pe.base[rva + 2];
+        if ((b0 == 0x48 || b0 == 0x4C || b0 == 0x44) && (b1 == 0x8B || b1 == 0x89) && (b2 & 0xC7) == 0x05) {
+            int32_t disp = 0;
+            std::memcpy(&disp, pe.base + rva + 3, 4);
+            if (rva + 7 + static_cast<intptr_t>(disp) == o.gfx_selected_id) {
+                uintptr_t fb = 0, fe = 0;
+                if (pe.FindFuncBounds(rva, fb, fe) && fb != dmB && seenFns.insert(fb).second) {
+                    selFuncs.emplace_back(fb, fe);
+                }
+            }
+        }
+    }
+
+    for (const auto& [fb, fe] : selFuncs) {
+        bool hasMsaa = false, hasMask = false;
+        uintptr_t selRefRva = 0;
+        for (uintptr_t rva = fb; rva + 7 <= fe; ++rva) {
+            uint8_t b0 = pe.base[rva], b1 = pe.base[rva + 1], b2 = pe.base[rva + 2];
+            if ((b0 == 0x48 || b0 == 0x4C) && (b1 == 0x8B || b1 == 0x89) && (b2 & 0xC7) == 0x05) {
+                int32_t disp = 0;
+                std::memcpy(&disp, pe.base + rva + 3, 4);
+                uintptr_t tgt = rva + 7 + static_cast<intptr_t>(disp);
+                if (tgt == o.menu_msaa_mode) hasMsaa = true;
+                if (tgt == o.gfx_selected_id && !selRefRva) selRefRva = rva;
+            }
+            if (b0 == 0x85 && b1 == 0x05) {
+                int32_t disp = 0;
+                std::memcpy(&disp, pe.base + rva + 2, 4);
+                if (rva + 6 + static_cast<intptr_t>(disp) == o.gfx_visible_mask) hasMask = true;
+            } else if (b0 == 0x83 && b1 == 0x3D) {
+                int32_t disp = 0;
+                std::memcpy(&disp, pe.base + rva + 2, 4);
+                if (rva + 7 + static_cast<intptr_t>(disp) == o.gfx_visible_mask) hasMask = true;
+            }
+        }
+        if (hasMsaa) {
+            o.fn_handle_menu_left_right = fb;
+            // Decode current_menu_page and gfx_page_id straight from the function's own switch jump table!
+            for (uintptr_t rva = fb; rva + 7 <= std::min<uintptr_t>(fe, fb + 0x50); ++rva) {
+                if (pe.base[rva] == 0x48 && pe.base[rva + 1] == 0x8B && pe.base[rva + 2] == 0x05) {
+                    int32_t disp = 0;
+                    std::memcpy(&disp, pe.base + rva + 3, 4);
+                    uintptr_t tgt = rva + 7 + static_cast<intptr_t>(disp);
+                    if (pe.IsInData(tgt)) o.current_menu_page = tgt;
+                }
+                if (pe.base[rva] == 0x4C && pe.base[rva + 1] == 0x8D && pe.base[rva + 2] == 0x05 && selRefRva) {
+                    int32_t disp = 0;
+                    std::memcpy(&disp, pe.base + rva + 3, 4);
+                    uintptr_t jtab = rva + 7 + static_cast<intptr_t>(disp);
+                    if (pe.IsInRdata(jtab) && jtab + 24 <= pe.rdata_va + pe.rdata_sz) {
+                        for (int idx = 0; idx < 6; ++idx) {
+                            int32_t jrel = 0;
+                            std::memcpy(&jrel, pe.base + jtab + idx * 4, 4);
+                            uintptr_t jtgt = jtab + static_cast<intptr_t>(jrel);
+                            if (jtgt >= selRefRva - 4 && jtgt <= selRefRva + 4) {
+                                o.gfx_page_id = idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Also resolve ui_language (first `movzwl [rip+disp32], eax` = 0F B7 05 inside fn_lr prologue)
+            for (uintptr_t rva = fb; rva + 7 <= std::min<uintptr_t>(fe, fb + 0x90); ++rva) {
+                if (pe.base[rva] == 0x0F && pe.base[rva + 1] == 0xB7 && pe.base[rva + 2] == 0x05) {
+                    int32_t disp = 0;
+                    std::memcpy(&disp, pe.base + rva + 3, 4);
+                    uintptr_t tgt = rva + 7 + static_cast<intptr_t>(disp);
+                    if (pe.IsInData(tgt)) {
+                        o.ui_language = tgt;
+                        break;
+                    }
+                }
+            }
+        } else if (hasMask) {
+            o.fn_handle_menu_up_down = fb;
+        }
+    }
+
+    // Optional: identify handle_menu_confirm (remaining func referencing both gfx_selected_id and current_menu_page)
+    if (o.current_menu_page) {
+        for (const auto& [fb, fe] : selFuncs) {
+            if (fb == o.fn_handle_menu_left_right || fb == o.fn_handle_menu_up_down) continue;
+            for (uintptr_t rva = fb; rva + 7 <= std::min<uintptr_t>(fe, fb + 0x80); ++rva) {
+                if (pe.base[rva] == 0x48 && pe.base[rva + 1] == 0x8B && pe.base[rva + 2] == 0x05) {
+                    int32_t disp = 0;
+                    std::memcpy(&disp, pe.base + rva + 3, 4);
+                    if (rva + 7 + static_cast<intptr_t>(disp) == o.current_menu_page) {
+                        o.fn_handle_menu_confirm = fb;
+                        break;
+                    }
+                }
+            }
+            if (o.fn_handle_menu_confirm) break;
+        }
+    }
+
+    o.menu_ready =
+        pe.ValidateHookPrologue(o.fn_array_add_menu_item) &&
+        pe.ValidateHookPrologue(o.fn_handle_menu_left_right) &&
+        pe.ValidateHookPrologue(o.fn_handle_menu_up_down) &&
+        o.current_menu_page != 0 && o.gfx_selected_id != 0 && o.gfx_visible_mask != 0;
+
+    SS_LOG_INFO("EngineResolver(Menu): ready=%d pageVar=0x%llx(gfxId=%lld) mask=0x%llx sel=0x%llx | addItem=0x%llx lr=0x%llx ud=0x%llx confirm=0x%llx",
+        o.menu_ready ? 1 : 0,
+        (unsigned long long)o.current_menu_page, (long long)o.gfx_page_id,
+        (unsigned long long)o.gfx_visible_mask, (unsigned long long)o.gfx_selected_id,
+        (unsigned long long)o.fn_array_add_menu_item, (unsigned long long)o.fn_handle_menu_left_right,
+        (unsigned long long)o.fn_handle_menu_up_down, (unsigned long long)o.fn_handle_menu_confirm);
+}
+
 inline bool ResolveEngineOffsets() {
     auto& o = Offsets();
     if (o.resolved) return o.core_ready;
@@ -300,7 +630,8 @@ inline bool ResolveEngineOffsets() {
         o.main_window_ptr              = rva::kMainWindowPtr;
 
         o.core_ready = true;
-        SS_LOG_INFO("EngineResolver: Tier-1 exact match (timestamp=%u, mode=%s)", o.pe_timestamp, o.mode.c_str());
+        ResolveJaiReflectionAndMenu(pe, o);
+        SS_LOG_INFO("EngineResolver: Tier-1 exact match (timestamp=%u, mode=%s, menu=%d)", o.pe_timestamp, o.mode.c_str(), o.menu_ready ? 1 : 0);
         return true;
     }
 
@@ -371,12 +702,8 @@ inline bool ResolveEngineOffsets() {
                 }
                 o.display_height = pe.FindLeaDataAfter(crtB, 0x120, 0x48, 0x05);
                 o.display_width  = pe.FindLeaDataAfter(crtB, 0x120, 0x48, 0x0D);
-                if (o.display_height && o.display_width == o.display_height + 8) {
-                    o.viewport_offset_x = o.display_height - 0x08;
-                    o.viewport_offset_y = o.display_height - 0x0C;
-                    o.viewport_width    = o.display_height - 0x10;
-                    o.viewport_height   = o.display_height - 0x14;
-                }
+                // Do not guess viewport_* relative to display_height (layout varies across versions);
+                // UpscalerManager uses exact SwapChain (0, 0, displayW, displayH) cleanly!
             }
         }
     }
@@ -411,6 +738,9 @@ inline bool ResolveEngineOffsets() {
             }
         }
     }
+
+    // 6b. Generic Jai Type_Info_Struct reflection + dynamic Native Graphics Menu discovery
+    ResolveJaiReflectionAndMenu(pe, o);
 
     bool coreFuncsOk =
         pe.ValidateHookPrologue(o.fn_compute_graphics_settings) &&

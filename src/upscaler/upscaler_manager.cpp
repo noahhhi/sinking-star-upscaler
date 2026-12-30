@@ -366,6 +366,7 @@ void UpscalerManager::Shutdown() {
 void UpscalerManager::OnBeginFrame() {
     has_pre_water_this_frame_ = false;
     upscaled_this_frame_ = false;
+    blit_skipped_this_frame_ = false;
 }
 
 void UpscalerManager::CapturePreWaterColor(ID3D12GraphicsCommandList* cmdList) {
@@ -397,7 +398,19 @@ void UpscalerManager::CapturePreWaterColor(ID3D12GraphicsCommandList* cmdList) {
     TransitionExplicit(cmdList, colorTex->resource_handle, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
     Transition(cmdList, pre_water_copy_, pre_water_state_, D3D12_RESOURCE_STATE_COPY_DEST);
 
-    cmdList->CopyResource(pre_water_copy_, colorTex->resource_handle);
+    // Use CopyTextureRegion(subresource 0) instead of CopyResource so mipmap count mismatches
+    // between main_color_target (multi-mip) and pre_water_copy_ (1 mip) are 100% valid on VKD3D-Proton & D3D12!
+    {
+        D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+        dstLoc.pResource = pre_water_copy_;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+        srcLoc.pResource = colorTex->resource_handle;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0;
+        cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    }
 
     TransitionExplicit(cmdList, colorTex->resource_handle, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
     has_pre_water_this_frame_ = true;
@@ -490,6 +503,8 @@ bool UpscalerManager::HandleHdrToLdrDraw(
         (currOrig.z - prevOrig.z) * (currOrig.z - prevOrig.z));
     float dirDot = currDir.x * prevDir.x + currDir.y * prevDir.y + currDir.z * prevDir.z;
     bool doReset = ucfg.reset_pending || !hasPrev || (dOrigin > 8.0f) || (dirDot < 0.7f);
+
+    static bool s_loggedOnce = false;
 
     // ========================================================
     // Step 1: Motion Vectors + Reactive Mask Compute Shader
@@ -724,8 +739,13 @@ bool UpscalerManager::HandleHdrToLdrDraw(
     D3D12_CPU_DESCRIPTOR_HANDLE t56CpuHandle = { heapCpuStart.ptr + SIZE_T(byteOff) };
 
     // Verify SwapChain backbuffer availability BEFORE overwriting t56!
-    UINT bbIdx = win->swap_chain->GetCurrentBackBufferIndex();
+    UINT bbIdx = swap_chain_->GetCurrentBackBufferIndex();
     if (bbIdx >= sc_buffer_count_ || !sc_buffers_[bbIdx]) return false;
+    if (!s_loggedOnce) {
+        SS_LOG_INFO("Upscaler active: %s (%ux%u -> %ux%u, preWater=%d, prevDepth=%d, bbIdx=%u)",
+            activeVer.c_str(), rw, rh, dw, dh, has_pre_water_this_frame_ ? 1 : 0, has_prev_depth_ ? 1 : 0, bbIdx);
+        s_loggedOnce = true;
+    }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC upSrv = {};
     upSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -757,7 +777,10 @@ bool UpscalerManager::HandleHdrToLdrDraw(
         float vpY = vpYPtr ? *vpYPtr : 0.0f;
         float vpW = vpWPtr ? *vpWPtr : float(dw);
         float vpH = vpHPtr ? *vpHPtr : float(dh);
-        if (vpW < 1.0f || vpH < 1.0f) { vpX = 0.0f; vpY = 0.0f; vpW = float(dw); vpH = float(dh); }
+        if (vpW < 1.0f || vpH < 1.0f || vpX < 0.0f || vpY < 0.0f ||
+            vpX + vpW > float(dw) + 1.0f || vpY + vpH > float(dh) + 1.0f) {
+            vpX = 0.0f; vpY = 0.0f; vpW = float(dw); vpH = float(dh);
+        }
 
         D3D12_VIEWPORT vp = { vpX, vpY, vpW, vpH, 0.0f, 1.0f };
         D3D12_RECT sc = {

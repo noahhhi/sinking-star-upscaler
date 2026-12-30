@@ -50,6 +50,8 @@ public:
         UINT vertexCount, UINT instanceCount, UINT startVertex, UINT startInstance);
 
     bool DidUpscaleThisFrame() const { return upscaled_this_frame_; }
+    bool DidSkipBlitThisFrame() const { return blit_skipped_this_frame_; }
+    void MarkBlitSkipped() { blit_skipped_this_frame_ = true; }
 
     // Debug resource getters for FrameCapture
     ID3D12Resource* GetMvResource() const { return mv_tex_; }
@@ -107,6 +109,7 @@ private:
 
     bool has_pre_water_this_frame_ = false;
     bool upscaled_this_frame_ = false;
+    bool blit_skipped_this_frame_ = false;
     LARGE_INTEGER qpc_freq_ = {};
     LARGE_INTEGER last_eval_qpc_ = {};
     bool has_last_eval_qpc_ = false;

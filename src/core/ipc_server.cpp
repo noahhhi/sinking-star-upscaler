@@ -24,25 +24,33 @@ std::string ReadJaiStringSafe(const JaiString* js) {
 }
 
 json GraphicsSettingsToJson(const GraphicsSettings& gs) {
+    const auto* base = reinterpret_cast<const uint8_t*>(&gs);
+    const auto& L = Offsets().gs_layout;
+    auto rdI8  = [&](int32_t off) -> int8_t  { int8_t v = 0;  if (off >= 0) std::memcpy(&v, base + off, 1); return v; };
+    auto rdU8  = [&](int32_t off) -> uint8_t { uint8_t v = 0; if (off >= 0) std::memcpy(&v, base + off, 1); return v; };
+    auto rdI32 = [&](int32_t off) -> int32_t { int32_t v = 0; if (off >= 0) std::memcpy(&v, base + off, 4); return v; };
+    auto rdI64 = [&](int32_t off) -> int64_t { int64_t v = 0; if (off >= 0) std::memcpy(&v, base + off, 8); return v; };
+    Vector3i fog = {};
+    if (L.volumetric_fog_size >= 0) std::memcpy(&fog, base + L.volumetric_fog_size, sizeof(fog));
     return json{
-        {"mode", int(gs.mode)},
-        {"ocean_count", gs.ocean_count},
-        {"volumetric_fog_size", {gs.volumetric_fog_size.x, gs.volumetric_fog_size.y, gs.volumetric_fog_size.z}},
-        {"reflection_width", gs.reflection_width},
-        {"reflection_height", gs.reflection_height},
-        {"reflection_count", gs.reflection_count},
-        {"omni_shadow_resolution", gs.omni_shadow_resolution},
-        {"spot_shadow_resolution", gs.spot_shadow_resolution},
-        {"soft_shadows", gs.soft_shadows != 0},
-        {"msaa", gs.msaa != 0},
-        {"evsm_size", gs.evsm_size},
-        {"shadow_size", gs.shadow_size},
-        {"shore_and_fft_size", gs.shore_and_fft_size},
-        {"shore_dilate_radius", gs.shore_dilate_radius},
-        {"enable_ao", gs.enable_ao != 0},
-        {"enable_local_shadows", gs.enable_local_shadows != 0},
-        {"enable_bloom", gs.enable_bloom != 0},
-        {"enable_fxaa", gs.enable_fxaa != 0},
+        {"mode", int(rdI8(L.mode))},
+        {"ocean_count", rdI64(L.ocean_count)},
+        {"volumetric_fog_size", {fog.x, fog.y, fog.z}},
+        {"reflection_width", rdI64(L.reflection_width)},
+        {"reflection_height", rdI64(L.reflection_height)},
+        {"reflection_count", rdI64(L.reflection_count)},
+        {"omni_shadow_resolution", rdI64(L.omni_shadow_resolution)},
+        {"spot_shadow_resolution", rdI64(L.spot_shadow_resolution)},
+        {"soft_shadows", rdU8(L.soft_shadows) != 0},
+        {"msaa", rdU8(L.msaa) != 0},
+        {"evsm_size", rdI32(L.evsm_size)},
+        {"shadow_size", rdI32(L.shadow_size)},
+        {"shore_and_fft_size", rdI32(L.shore_and_fft_size)},
+        {"shore_dilate_radius", rdI32(L.shore_dilate_radius)},
+        {"enable_ao", rdU8(L.enable_ao) != 0},
+        {"enable_local_shadows", rdU8(L.enable_local_shadows) != 0},
+        {"enable_bloom", rdU8(L.enable_bloom) != 0},
+        {"enable_fxaa", rdU8(L.enable_fxaa) != 0},
     };
 }
 

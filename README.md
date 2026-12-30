@@ -1,41 +1,124 @@
-# Order of the Sinking Star — Performance Optimization & Temporal Upscaling (DLSS 4.5 / FSR 3.1 / FSR 4.1.2)
+# Order of the Sinking Star — DLSS 4.5 & FSR 4 Native Upscaler Mod
 
-Native C++20 D3D12 interposer (`dxgi.dll`), programmatic IPC control bridge, hardware GPU profiler, and RTX 5090 D CUDA static/dynamic Image Quality evaluation suite for **Order of the Sinking Star** (《沉星之序》, Steam AppID `499170`, BuildID `27506648`, custom Jai D3D12 engine).
+Native C++20 D3D12 interposer (`dxgi.dll`) for **Order of the Sinking Star** (《沉星之序》, Steam AppID `499170`, custom Jai D3D12 engine), delivering **NVIDIA DLSS 4.5 (2nd-Gen Transformer Preset M)** on RTX GPUs and **AMD FSR 4.1.2 INT8 (Full & Lite)** on Steam Deck OLED / Linux (Proton + VKD3D-Proton) and Windows — integrated **directly into the game's native Graphics Settings menu** with full controller, Steam Deck Game Mode, and multi-language support.
 
-> Coexists cleanly with third-party `d3d12.dll` (SCSKiller) via a 20-ordinal `dxgi.dll` proxy + IAT hook on `d3d12.dll!#101`. Never modifies saves, `d3d12.dll`, or `scskiller.cfg`.
+> **Safe & Non-Invasive**: Coexists cleanly with third-party `d3d12.dll` (SCSKiller) via a 20-ordinal `dxgi.dll` proxy + IAT hook on `d3d12.dll!#101`. Never modifies game saves (`settings.menu_state`), `d3d12.dll`, or `scskiller.cfg`.
 
-## Key Achievements (Verified on 4K `3840x2160` / RTX 5090 D / Ryzen 7 9800X3D)
-- **Scene GPU & VRAM Reduction**: Clean Engine `Balanced (mode=3)` + `MSAA Off` + `FXAA Off` + `2560x1440` internal render target cuts scene GPU time by **-58.4%** (`3.911 -> 1.628 ms`) and VRAM by **-2.2 to -2.7 GB** (`7.26–7.50 GB -> 4.81–5.09 GB`).
-- **Maximum Performance (`Balanced + FSR 3.1.5 Quality`)**: Total GPU time drops **-44.4%** (`3.911 -> 2.176 ms`, `0.515 ms` upscaler), board power drops **-20.5%** (`131.5 W -> 104.6 W`), VRAM drops **-35.8%**.
-- **Superior Dynamic IQ (`DLSS 4.5 Preset M/L` & `FSR 4.1.2 INT8` Quality 1440p → 4K)**:
-  - **DLSS 4.5 2nd-Gen Transformer Preset M**: `ESPR = 1.003`, `HF-FFT = 1.018–1.042` (matches/exceeds Native 4K 4x MSAA+FXAA sharpness & detail), `TFI_ratio = 0.932–0.962` (less flicker than native), peak-pan rigid roof `PSNR = 35.13 dB`.
-  - **FSR 4.1.2-exact INT8** (running natively on RTX 5090 D): `ESPR = 0.966–0.982`, `GTS = 0.0051`, `-2.25 GB` VRAM.
-  - **Zero Moving-Character Ghosting**: Dual-source Reactive Mask (pre/post-translucent HDR diff + Reversed-Z 2x2 `prevDepth` disocclusion detector) cleanly isolates translucent water/portals/outlines and running characters while leaving rigid world geometry at `0.0`.
-  - **Exact Sub-Pixel Stability**: Verified `eval_jitter_sign = (+1, +1)` (2.1x lower static edge wobble), `MV = (+1, +1)` pixel-space jitter-compensated camera reprojection, and v1.0 Root Signature static sampler `MipLODBias` compensation on `s0..s3, s10`.
-- **Zero-Script Persistent Usage**: Drop `dxgi.dll` + `sinking_star_upscaler.ini` in the game folder and launch normally from Steam. Live conflict-free hotkeys: **`F10`** (Toggle Upscaler On/Off), **`F11`** (Cycle `DLSS 4.5 M -> FSR 4.1.2 -> FSR 3.1.5 -> Off`).
+---
 
-## Quick Start
+## One-Click Install
+
+### Windows (PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.ps1 | iex
+```
+*Auto-detects your Steam library, selects `balanced_dlss45_m` on NVIDIA RTX (or `balanced_fsr4_q` on AMD/Intel), verifies `dxgi.dll` SHA-256, and backs up any existing `dxgi.dll`.*
+
+Optional preset / uninstall:
+```powershell
+# Choose a specific preset (balanced_dlss45_m | ultra_iq_dlss45_m | balanced_fsr4_q):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.ps1))) -Preset ultra_iq_dlss45_m
+
+# Clean uninstall (restores any backed-up dxgi.dll):
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.ps1))) -Uninstall
+```
+
+### Steam Deck / SteamOS / Linux (Bash)
+```bash
+curl -fsSL https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.sh | bash
+```
+Then set Steam Launch Options for **Order of the Sinking Star** (**Properties → Launch Options**):
+```bash
+WINEDLLOVERRIDES="dxgi=n,b" %command%
+```
+For **FSR 4 on Steam Deck / AMD**, place a single community GitHub **FSR 4.1.2 INT8** DLL (`amd_fidelityfx_upscaler_dx12.dll` — **`4.1.2l-lossy`** recommended for Steam Deck OLED, **`4.1.2l-exact`** for maximum Lite sharpness, or **`4.1.2-exact`** for maximum desktop/handheld IQ) right next to `dxgi.dll` in the game folder (no `amdxc64.dll` shim or extra `WINEDLLOVERRIDES` required!).
+
+Uninstall on SteamOS / Linux:
+```bash
+curl -fsSL https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.sh | bash -s -- --uninstall
+```
+
+---
+
+## Native In-Game Graphics Menu Integration (Steam Deck & PC)
+
+No external overlay or keyboard shortcuts are required on Steam Deck! Open the game's native **Graphics (`图形` / `圖形` / `Graphics`)** menu:
+
+1. **Upscaling Row (replaces `MSAA` / `多重采样抗锯齿`)**:
+   - Auto-adapts to your hardware and UI language (Simplified Chinese, Traditional Chinese, English):
+     - **NVIDIA RTX**: `← 超分辨率：DLSS 4.5（Preset M） →` / `← Upscaling: DLSS 4.5 (Preset M) →`
+     - **Steam Deck / AMD**: `← 超分辨率：FSR 4.1.2 Lite →` / `← Upscaling: FSR 4.1.2 Lite →`
+     - **Dual-capable (RTX + FSR 4 DLL)**: Cycles `DLSS 4.5 ↔ FSR 4 ↔ Off (Native)`
+2. **Render Scale Row (added directly below Upscaling)**:
+   - Displays live tier, scale percentage, and exact internal resolution:
+     - `原生 AA / Native AA (100%)`
+     - `超高质量 / Ultra Quality (77%)`
+     - `质量 / Quality (67%)` ⭐ Recommended (`854x534` on Steam Deck, `2560x1440` on 4K)
+     - `平衡 / Balanced (58%)` (`742x464` on Steam Deck, `2228x1252` on 4K)
+     - `性能 / Performance (50%)` (`640x400` on Steam Deck, `1920x1080` on 4K)
+   - Controlled natively via **D-Pad / Left Stick Left-Right**, **A Button / Enter**, or **Arrow Keys**.
+   - Automatically persists changes to `sinking_star_upscaler.ini` without touching `settings.menu_state`.
+3. **Optional Desktop Hotkeys**: **`F10`** toggles Upscaling On/Off, **`F11`** cycles available deep-learning upscalers (`DLSS 4.5 → FSR 4 → Off`).
+
+---
+
+## Verified Performance & Image Quality Benchmarks
+
+### 1. Steam Deck OLED (`1280x800 @ 90 Hz`, SteamOS 3.9.10, Proton 11.0 + VKD3D-Proton)
+Head-to-head comparison against **Stock Native 800p Quality (`26.4 FPS`)** and **AMD Official `FSR 4.1.2 *` (`amdxcffx64.dll` + `FSR4Injector` shim)** — evaluated with deterministic 11-frame `pan_yaw` sweeps on CUDA (`tools/iq/metrics.py`):
+
+| Profile (`1280x800` Output) | Internal RT | FPS | Total GPU | Upscaler | VRAM | PSNR | SSIM | `ESPR` | `HF-FFT` | `TFI_ratio` | `GTS` (Ghosting ↓) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Stock Native 800p Quality** (Ref) | `1280x800` | `26.4` | `37.69 ms` | `0.00 ms` | `3,439 MB` | Ref | Ref | `1.000` | `1.000` | `1.000` | Ref |
+| **AMD Official `FSR 4.1.2 *` Quality** *(3 DLLs + shim)* | `854x534` | `72.5` | `13.56 ms` | `2.43 ms` | `2,673 MB` | `32.15 dB` | `0.9453` | `0.957` | `0.934` | `0.852` | `0.0159` |
+| **GitHub `4.1.2l-lossy` Quality** ⭐ **Recommended Deck** | `854x534` | **`68.9` (+161%)** | `14.17 ms` | `2.97 ms` | `2,690 MB` (`-749`) | **`32.88 dB`** | **`0.9537`** | `0.968` | **`0.973`** | **`0.870`** | **`0.0132`** |
+| **GitHub `4.1.2l-lossy` Balanced** | `742x464` | **`75.7` (+187%)** | `12.86 ms` | `2.95 ms` | `2,684 MB` (`-755`) | `31.97 dB` | `0.9408` | `0.956` | `0.959` | `0.852` | `0.0178` |
+| **GitHub `4.1.2l-exact` Quality** *(Sharpest Lite)* | `854x534` | **`68.1` (+158%)** | `14.37 ms` | `3.12 ms` | `2,690 MB` (`-749`) | `32.32 dB` | `0.9487` | **`1.012`** | **`1.040`** | `0.934` | `0.0203` |
+| **GitHub `4.1.2-exact` (Full INT8) Quality** ⭐ **Max IQ** | `854x534` | **`59.5` (+125%)** | `16.48 ms` | `5.16 ms` | `2,687 MB` (`-752`) | **`33.08 dB`** | **`0.9560`** | **`1.035`** | **`1.071`** | `0.973` | `0.0156` |
+| **Performance + GitHub `4.1.2l-exact` Quality** | `854x534` | **`80.2` (+204%)** | `12.11 ms` | `3.14 ms` | **`2,606 MB` (`-833`)** | — | — | — | — | — | — |
+
+> **Why GitHub Community FSR 4.1.2 INT8 wins over AMD Official on Steam Deck**: `+0.73 to +0.93 dB` higher PSNR, `+4.2% to +14.7%` higher HF-FFT detail, `17%` lower motion ghosting (`GTS`), and **single-DLL drop-in deployment** (`amd_fidelityfx_upscaler_dx12.dll` only — no `amdxcffx64.dll` or `amdxc64.dll` shim needed).
+
+### 2. Windows 4K (`3840x2160` on RTX 5090 D / Ryzen 7 9800X3D)
+- **Scene GPU & VRAM Reduction**: Engine `Balanced (mode=3)` + `MSAA Off` + `FXAA Off` + `2560x1440` internal render target cuts scene GPU time by **-58.4%** (`3.911 → 1.628 ms`) and VRAM by **-2.2 to -2.6 GB** (`7.26–7.50 GB → 4.82–5.09 GB`).
+- **DLSS 4.5 2nd-Gen Transformer Preset M (1440p → 4K)**: `ESPR = 1.003`, `HF-FFT = 1.018–1.042` (matches/exceeds Native 4K 4x MSAA+FXAA detail), `TFI_ratio = 0.932–0.962` (less shimmer than native), peak-pan rigid roof `PSNR = 35.13 dB`, zero moving-character ghosting.
+- **FSR 4.1.2-exact INT8 (1440p → 4K)**: `ESPR = 0.966–0.982`, `GTS = 0.0051`, `-2.25 GB` VRAM.
+- **Dynamic Quality Pipeline**: Verified `eval_jitter_sign = (+1, +1)` (2.10× lower static edge wobble), pixel-space jitter-compensated camera reprojection MV (`+1, +1`), dual-source Reactive Mask (pre/post-translucent HDR diff + Reversed-Z 2×2 `prevDepth` disocclusion), and v1.0 Root Signature static sampler `MipLODBias` compensation on `s0..s3, s10`.
+
+---
+
+## Multi-Version Steam Update Compatibility (Zero-Hardcoding Design)
+
+Built to survive Steam game updates automatically without crashing:
+- **Generic Jai `Type_Info_Struct` Runtime Reflection**: Reads exact struct member byte offsets (`Graphics_Settings`, `Render_Context_D3D`) live from the executable's own Jai RTTI metadata — automatically adapts when updates add/remove struct fields (e.g. `shore_dilate_radius` added between Nov & Dec 2026 shifting `enable_fxaa` from `+0x5b` to `+0x5f`).
+- **3-Tier Dynamic PE Resolver**: Uses `.rdata` anchor strings + `.pdata` `RUNTIME_FUNCTION` bounds + RIP-relative decoding to resolve all engine functions, globals, and native Graphics Menu hooks (`addItem`, `leftRight`, `upDown`, `confirm`, `the_language`) with zero hardcoded RVAs; gracefully degrades to **Tier-3 transparent DXGI passthrough** on incompatible major rewrites.
+- **Compile- & Register-Shift-Invariant DXBC `PSV0` Shader Classifier**: Uniquely classifies `hdr_to_ldr`, `fxaa`, `blit`, and `histogram_build` by exact `PSV0` resource binding topology even when `shaders.package` is recompiled AND global texture slot registers shift (verified across `t55/t56` → `t56/t57`).
+- **Pre-Blit Backbuffer `ClearRenderTargetView` Guard**: Automatically suppresses redundant pre-Blit `(0,0,0,0)` backbuffer clears present in older engine builds.
+
+### Live-Verified Across 3 Real Historical Steam Builds
+
+| Steam Build / Manifest | Binary Date & Rev | `shaders.package` | Resolver Mode | Jai RTTI `enable_fxaa` | `PSV0` Shader Fallback | Native Menu (`4/4` Hooks) | DLSS 4.5 / FSR 4 Live |
+|---|---|---|---|---|---|---|---|
+| **2026-11-25** (`719065271286077131`) | `2026-11-21` (`r68307`) | `80.26 MB` (`t55/t56`) | `dynamic_aob_xref` | `+0x5b` (17 fields) | Fired (`t55/t56`, `t55`) | ✅ `add/lr/ud/conf` | ✅ Verified |
+| **2026-12-18** (`6703952544606274627`) | `2026-12-15` | `78.96 MB` (`t56/t57`) | `dynamic_aob_xref` | `+0x5f` (18 fields) | Hash + PSV0 ready | ✅ `add/lr/ud/conf` | ✅ Verified |
+| **2026-12-19** (`5748244349527229355`) | `2026-12-18` (`r69283`, Build `27506648`) | `78.96 MB` (`t56/t57`) | `exact_27506648` + forced Tier-2 | `+0x5f` (18 fields) | Hash + PSV0 ready | ✅ Windows + Steam Deck | ✅ Verified |
+
+---
+
+## Building from Source
 
 ```powershell
-# Build native dxgi.dll (requires llvm-mingw Clang + signed DXC; zero extra runtime DLL deps)
+# Requires llvm-mingw Clang + Windows SDK DXC (produces standalone dxgi.dll with zero extra runtime DLL deps)
 .\build.ps1
 
-# Deploy recommended preset (Balanced + DLSS 4.5 Preset M Quality) with automatic backup
-C:\Python312\python.exe tools\control\game_runner.py deploy --preset balanced_dlss45_m
-
-# Other presets: max_perf_fsr31_q | ultra_iq_dlss45_m | balanced_fsr4_q
-# Restore vanilla game folder anytime:
-C:\Python312\python.exe tools\control\game_runner.py restore
+# Run multi-version PE resolver unit tests (real PE + shifted synthetic PE + corrupted passthrough PE):
+.\build\test_resolver.exe "<path-to-sinking_star.exe>"
 ```
 
 ## Directory Layout
-- `docs/` — Reverse-engineering, render graph, SDK ABI, and final benchmark/IQ reports:
-  - `01-environment-and-engine-survey.md`
-  - `02-engine-internals-and-rvas.md`
-  - `03-shader-pipeline-and-upscaling-hooks.md`
-  - `04-sdk-and-toolchain-integration.md`
-  - `05-performance-and-iq-results.md`
-- `src/` — Native C++20 `dxgi.dll` interposer, Jai engine hooks, D3D12 timestamp profiler, lossless PNG frame capture, Named Pipe JSON-RPC IPC, HLSL MV+Reactive compute shader, NGX DLSS 4.5 & FFX FSR 3.1/4.1.2 backends, and INI config/hotkey loader.
-- `configs/presets/` — Ready-to-deploy INI presets (`balanced_dlss45_m.ini`, `max_perf_fsr31_q.ini`, `ultra_iq_dlss45_m.ini`, `balanced_fsr4_q.ini`).
-- `tools/` — Python 3.12 programmatic control (`tools/control/`), automated profiling & calibration (`tools/benchmark/`), and RTX 5090 D CUDA NVRTC PTX-JIT static & dynamic IQ suite (`tools/iq/metrics.py`).
-- `research/` — Read-only binary reflection, shader package, and shader hash generator scripts.
+- `src/` — Native C++20 `dxgi.dll` proxy, generic x86-64 trampoline, Jai RTTI + dynamic multi-version resolver, native Graphics Menu hooks, D3D12 timestamp profiler, lossless PNG capture, Named Pipe + loopback TCP IPC, HLSL MV+Reactive compute shader, NGX DLSS 4.5 & FFX FSR 4 backends, and INI auto-persistence.
+- `configs/presets/` — Deep-learning presets (`balanced_dlss45_m.ini`, `ultra_iq_dlss45_m.ini`, `balanced_fsr4_q.ini`, `steamdeck_fsr4_lite.ini`).
+- `scripts/` — One-click installers & uninstallers (`install.ps1` for Windows, `install.sh` for SteamOS / Steam Deck / Linux).
+- `docs/` — Architecture, render graph, SDK ABI, Windows 4K IQ/perf report (`05`), and Steam Deck FSR 4 Lite vs Full vs AMD Official report (`06`).
+- `tools/` — Programmatic IPC automation (`tools/control/`), benchmark suites (`tools/benchmark/`), and CUDA NVRTC static/dynamic IQ metrics (`tools/iq/metrics.py`).
+- `research/` — Read-only binary reflection, shader package inspection, and multi-version resolver verification harness.

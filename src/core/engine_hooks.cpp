@@ -19,6 +19,22 @@ JaiHook g_hookComputeGfx;
 JaiHook g_hookBindViewpoint;
 JaiHook g_hookRenderFrame;
 JaiHook g_hookEvalCamera;
+JaiHook g_hookMenuAddItem;
+JaiHook g_hookMenuLeftRight;
+JaiHook g_hookMenuUpDown;
+JaiHook g_hookMenuConfirm;
+
+struct EngineMenuItem {
+    JaiString label;       // +0x00 (16B)
+    int32_t   id;          // +0x10
+    int32_t   _pad0;       // +0x14
+    double    slider_val;  // +0x18 (-1.0 for choice items)
+    uint8_t   enabled;     // +0x20 (1)
+    uint8_t   selectable;  // +0x21 (1)
+    uint8_t   is_disabled; // +0x22 (0=normal, 1=dimmed)
+    uint8_t   _pad1[5];    // +0x23..0x27
+};
+static_assert(sizeof(EngineMenuItem) == 40, "EngineMenuItem size mismatch");
 
 using PfnComputeGraphicsSettings = void(*)(void* ctx, uint8_t mode, int64_t msaaMode, int64_t rtW, int64_t rtH, GraphicsSettings* outSettings);
 using PfnSwitchGraphicsSettings  = void(*)(void* ctx, int64_t rtW, int64_t rtH, uint8_t mode, int64_t msaaMode);
@@ -28,11 +44,329 @@ using PfnPopulateBindViewpointC  = void(*)(uint64_t a1, uint64_t a2, uint64_t a3
 using PfnRenderFrame             = void(*)(uint64_t a1, uint64_t a2);
 using PfnEvaluateCameraPose      = void(*)(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 using PfnLoadLevelWrapper        = void(*)(void* ctx, void* em, const JaiString* levelName);
+using PfnArrayAddMenuItem        = void(*)(void* ctx, void* arr, const EngineMenuItem* item);
+using PfnHandleMenuLeftRight     = void(*)(void* ctx, int64_t delta);
+using PfnHandleMenuUpDown        = void(*)(void* ctx, int64_t delta);
+using PfnHandleMenuConfirm       = void(*)(void* ctx);
 
 PfnComputeGraphicsSettings g_origComputeGfx = nullptr;
 PfnPopulateBindViewpointC  g_origBindViewpoint = nullptr;
 PfnRenderFrame             g_origRenderFrame = nullptr;
 PfnEvaluateCameraPose      g_origEvalCamera = nullptr;
+PfnArrayAddMenuItem        g_origMenuAddItem = nullptr;
+PfnHandleMenuLeftRight     g_origMenuLeftRight = nullptr;
+PfnHandleMenuUpDown        g_origMenuUpDown = nullptr;
+PfnHandleMenuConfirm       g_origMenuConfirm = nullptr;
+
+// Static storage for menu item UTF-8 labels (main UI thread only, valid through draw_menu_list)
+std::string g_menuUpscalerLabel;
+std::string g_menuScaleLabel;
+
+constexpr const char* kScaleTiers[5] = {
+    "native", "ultra_quality", "quality", "balanced", "performance"
+};
+
+int FindScaleTierIndex(const std::string& tier) {
+    std::string l = LowerStr(tier);
+    if (l == "dlaa" || l == "native") return 0;
+    if (l == "ultra_quality" || l == "uq") return 1;
+    if (l == "quality" || l == "q") return 2;
+    if (l == "balanced" || l == "b") return 3;
+    if (l == "performance" || l == "p" || l == "ultra_performance" || l == "up") return 4;
+    return 2; // default: quality
+}
+
+std::string FormatFsr4DisplayName(const std::string& rawVer) {
+    if (rawVer.empty()) return "FSR 4";
+    if (rawVer.find("4.1.2l") != std::string::npos) return "FSR 4.1.2 Lite";
+    if (rawVer.find("4.1.2") != std::string::npos)  return "FSR 4.1.2";
+    if (rawVer.find("FSR") != std::string::npos)    return rawVer;
+    return "FSR " + rawVer;
+}
+
+void ApplyMenuUpscalerChange(UpscalerBackend newBackend, const std::string& newTier) {
+    auto& st = State();
+    const auto& offs = Offsets();
+    auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+    auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+    int64_t dispW = (dwPtr && *dwPtr > 0) ? *dwPtr : 1920;
+    int64_t dispH = (dhPtr && *dhPtr > 0) ? *dhPtr : 1080;
+
+    int32_t rw = 0, rh = 0;
+    if (newBackend != UpscalerBackend::Off) {
+        ComputeQualityResolution(newTier, dispW, dispH, rw, rh);
+    }
+
+    HMODULE selfMod = nullptr;
+    std::string dlssPreset;
+    float sharpness = 0.0f, mipBias = 0.0f, reactScale = 1.5f, depthReactScale = 3.0f;
+    bool autoMip = true, hotkeysOn = true;
+    int8_t curGfxMode = -1;
+    if (auto* pGs = ExePtrOrNull<uint8_t>(offs.active_graphics_settings)) {
+        if (offs.gs_layout.mode >= 0) curGfxMode = static_cast<int8_t>(pGs[offs.gs_layout.mode]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(st.mtx);
+        st.upscaler.backend = newBackend;
+        st.upscaler.quality_tier = newTier;
+        st.upscaler.render_w = (newBackend != UpscalerBackend::Off) ? rw : 0;
+        st.upscaler.render_h = (newBackend != UpscalerBackend::Off) ? rh : 0;
+        st.upscaler.jitter_enabled = (newBackend != UpscalerBackend::Off);
+        st.upscaler.reset_pending = true;
+        st.startup_ini.quality_tier = newTier;
+        st.startup_ini.render_w = 0;
+        st.startup_ini.render_h = 0;
+
+        if (newBackend != UpscalerBackend::Off) {
+            st.gfx_overrides.msaa = false;
+            st.gfx_overrides.enable_fxaa = false;
+            st.req_msaa_mode = 2; // Off
+            st.req_render_w = rw;
+            st.req_render_h = rh;
+            st.req_restore_native_res = false;
+        } else {
+            st.gfx_overrides.msaa.reset();
+            st.gfx_overrides.enable_fxaa.reset();
+            st.req_msaa_mode = 0; // Auto
+            st.req_restore_native_res = true;
+        }
+        st.switch_pending = true;
+
+        selfMod = st.self_module;
+        dlssPreset = st.upscaler.dlss_preset;
+        sharpness = st.upscaler.sharpness;
+        autoMip = st.upscaler.auto_mip_bias;
+        mipBias = st.upscaler.mip_lod_bias;
+        reactScale = st.upscaler.reactive_scale;
+        depthReactScale = st.upscaler.depth_reactive_scale;
+        hotkeysOn = st.startup_ini.hotkeys_enabled;
+    }
+
+    SaveUpscalerIniConfig(selfMod, newBackend, newTier, dlssPreset, sharpness,
+        autoMip, mipBias, reactScale, depthReactScale, curGfxMode, hotkeysOn);
+    SS_LOG_INFO("GraphicsMenu updated: backend=%d tier=%s rt=%dx%d",
+        (int)newBackend, newTier.c_str(), rw, rh);
+}
+
+void CycleMenuItemAction(int64_t selectedId, int64_t delta) {
+    auto& st = State();
+    bool dlssAvail = false, fsr4Avail = false;
+    UpscalerBackend curB = UpscalerBackend::Off;
+    std::string curTier = "quality";
+    {
+        std::lock_guard<std::mutex> lock(st.mtx);
+        dlssAvail = st.dlss_available;
+        fsr4Avail = st.fsr4_available;
+        curB = st.upscaler.backend;
+        curTier = st.upscaler.quality_tier.empty() ? st.startup_ini.quality_tier : st.upscaler.quality_tier;
+    }
+    if (!dlssAvail && !fsr4Avail) return;
+
+    int step = (delta < 0) ? -1 : 1;
+    if (selectedId == 5) {
+        std::vector<UpscalerBackend> choices;
+        if (dlssAvail) choices.push_back(UpscalerBackend::DLSS);
+        if (fsr4Avail) choices.push_back(UpscalerBackend::FSR4);
+        choices.push_back(UpscalerBackend::Off);
+        int idx = static_cast<int>(choices.size()) - 1;
+        for (int i = 0; i < static_cast<int>(choices.size()); ++i) {
+            if (choices[i] == curB) { idx = i; break; }
+        }
+        int nextIdx = (idx + step + static_cast<int>(choices.size())) % static_cast<int>(choices.size());
+        ApplyMenuUpscalerChange(choices[nextIdx], curTier);
+    } else if (selectedId == 6) {
+        if (curB == UpscalerBackend::Off) return;
+        int idx = FindScaleTierIndex(curTier);
+        int nextIdx = (idx + step + 5) % 5;
+        ApplyMenuUpscalerChange(curB, kScaleTiers[nextIdx]);
+    }
+}
+
+void Detour_ArrayAddMenuItem(void* ctx, void* arr, const EngineMenuItem* item) {
+    if (!item || !g_origMenuAddItem) {
+        if (g_origMenuAddItem) g_origMenuAddItem(ctx, arr, item);
+        return;
+    }
+    const auto& offs = Offsets();
+    auto* pagePtr = ExePtrOrNull<int64_t>(offs.current_menu_page);
+    if (offs.menu_ready && pagePtr && *pagePtr == offs.gfx_page_id && item->id == 5) {
+        auto& st = State();
+        bool dlssAvail = false, fsr4Avail = false;
+        UpscalerBackend curB = UpscalerBackend::Off;
+        std::string curTier, dlssPreset, activeVer;
+        {
+            std::lock_guard<std::mutex> lock(st.mtx);
+            dlssAvail = st.dlss_available;
+            fsr4Avail = st.fsr4_available;
+            curB = st.upscaler.backend;
+            curTier = st.upscaler.quality_tier.empty() ? st.startup_ini.quality_tier : st.upscaler.quality_tier;
+            dlssPreset = st.upscaler.dlss_preset.empty() ? "M" : st.upscaler.dlss_preset;
+            activeVer = st.active_upscaler_version;
+        }
+
+        if (dlssAvail || fsr4Avail) {
+            // Read active UI language directly from the dynamically resolved `the_language` global
+            // (0=EN, 9=ZH-TW, 10=ZH-CN; matches game's own font selection so glyphs always render cleanly!)
+            auto* langPtr = ExePtrOrNull<uint16_t>(offs.ui_language);
+            uint16_t langId = langPtr ? *langPtr : 0;
+            bool isZhCn = (langId == 10);
+            bool isZhTw = (langId == 9);
+
+            auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+            auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+            int64_t dispW = (dwPtr && *dwPtr > 0) ? *dwPtr : 1920;
+            int64_t dispH = (dhPtr && *dhPtr > 0) ? *dhPtr : 1080;
+
+            std::string availHint;
+            if (dlssAvail && fsr4Avail) availHint = "DLSS 4.5 / FSR 4";
+            else if (dlssAvail)         availHint = "DLSS 4.5";
+            else                        availHint = "FSR 4";
+
+            if (curB == UpscalerBackend::DLSS) {
+                if (isZhCn)      g_menuUpscalerLabel = "\xE8\xB6\x85\xE5\x88\x86\xE8\xBE\xA8\xE7\x8E\x87\xEF\xBC\x9A" "DLSS 4.5\xEF\xBC\x88Preset " + dlssPreset + "\xEF\xBC\x89";
+                else if (isZhTw) g_menuUpscalerLabel = "\xE8\xB6\x85\xE8\xA7\xA3\xE6\x9E\x90\xE5\xBA\xA6\xEF\xBC\x9A" "DLSS 4.5\xEF\xBC\x88Preset " + dlssPreset + "\xEF\xBC\x89";
+                else             g_menuUpscalerLabel = "Upscaling: DLSS 4.5 (Preset " + dlssPreset + ")";
+            } else if (curB == UpscalerBackend::FSR4) {
+                std::string fsrName = FormatFsr4DisplayName(activeVer);
+                if (isZhCn)      g_menuUpscalerLabel = "\xE8\xB6\x85\xE5\x88\x86\xE8\xBE\xA8\xE7\x8E\x87\xEF\xBC\x9A" + fsrName;
+                else if (isZhTw) g_menuUpscalerLabel = "\xE8\xB6\x85\xE8\xA7\xA3\xE6\x9E\x90\xE5\xBA\xA6\xEF\xBC\x9A" + fsrName;
+                else             g_menuUpscalerLabel = "Upscaling: " + fsrName;
+            } else {
+                if (isZhCn)      g_menuUpscalerLabel = "\xE8\xB6\x85\xE5\x88\x86\xE8\xBE\xA8\xE7\x8E\x87\xEF\xBC\x9A\xE5\x85\xB3\xE9\x97\xAD\xEF\xBC\x88\xE5\x8E\x9F\xE7\x94\x9F / " + availHint + "\xEF\xBC\x89";
+                else if (isZhTw) g_menuUpscalerLabel = "\xE8\xB6\x85\xE8\xA7\xA3\xE6\x9E\x90\xE5\xBA\xA6\xEF\xBC\x9A\xE9\x97\x9C\xE9\x96\x89\xEF\xBC\x88\xE5\x8E\x9F\xE7\x94\x9F / " + availHint + "\xEF\xBC\x89";
+                else             g_menuUpscalerLabel = "Upscaling: Off (Native / " + availHint + ")";
+            }
+
+            EngineMenuItem modItem = *item;
+            modItem.label.count = static_cast<int64_t>(g_menuUpscalerLabel.size());
+            modItem.label.data  = g_menuUpscalerLabel.c_str();
+            g_origMenuAddItem(ctx, arr, &modItem);
+
+            // Append Row id=6: Render Scale right below Row id=5!
+            int tierIdx = FindScaleTierIndex(curTier);
+            int32_t rw = 0, rh = 0;
+            ComputeQualityResolution(kScaleTiers[tierIdx], dispW, dispH, rw, rh);
+            char resBuf[64];
+            std::snprintf(resBuf, sizeof(resBuf), "%dx%d", rw, rh);
+
+            static constexpr const char* kPctStr[5]   = { "100%", "77%", "67%", "58%", "50%" };
+            static constexpr const char* kEnNames[5]  = { "Native AA", "Ultra Quality", "Quality", "Balanced", "Performance" };
+            static constexpr const char* kCnNames[5]  = {
+                "\xE5\x8E\x9F\xE7\x94\x9F AA",                     // 原生 AA
+                "\xE8\xB6\x85\xE9\xAB\x98\xE8\xB4\xA8\xE9\x87\x8F", // 超高质量
+                "\xE8\xB4\xA8\xE9\x87\x8F",                        // 质量
+                "\xE5\xB9\xB3\xE8\xA1\xA1",                        // 平衡
+                "\xE6\x80\xA7\xE8\x83\xBD"                         // 性能
+            };
+            static constexpr const char* kTwNames[5]  = {
+                "\xE5\x8E\x9F\xE7\x94\x9F AA",                     // 原生 AA
+                "\xE8\xB6\x85\xE9\xAB\x98\xE7\x95\xAB\xE8\xB3\xAA", // 超高畫質
+                "\xE7\x95\xAB\xE8\xB3\xAA",                        // 畫質
+                "\xE5\xB9\xB3\xE8\xA1\xA1",                        // 平衡
+                "\xE6\x95\x88\xE8\x83\xBD"                         // 效能
+            };
+
+            if (curB != UpscalerBackend::Off) {
+                if (isZhCn) {
+                    g_menuScaleLabel = std::string("\xE6\xB8\xB2\xE6\x9F\x93\xE6\xAF\x94\xE4\xBE\x8B\xEF\xBC\x9A") +
+                        kCnNames[tierIdx] + "\xEF\xBC\x88" + kPctStr[tierIdx] + " \xC2\xB7 " + resBuf + "\xEF\xBC\x89";
+                } else if (isZhTw) {
+                    g_menuScaleLabel = std::string("\xE6\xB8\xB2\xE6\x9F\x93\xE6\xAF\x94\xE4\xBE\x8B\xEF\xBC\x9A") +
+                        kTwNames[tierIdx] + "\xEF\xBC\x88" + kPctStr[tierIdx] + " \xC2\xB7 " + resBuf + "\xEF\xBC\x89";
+                } else {
+                    g_menuScaleLabel = std::string("Render Scale: ") +
+                        kEnNames[tierIdx] + " (" + kPctStr[tierIdx] + " - " + resBuf + ")";
+                }
+            } else {
+                if (isZhCn)      g_menuScaleLabel = "\xE6\xB8\xB2\xE6\x9F\x93\xE6\xAF\x94\xE4\xBE\x8B\xEF\xBC\x9A\xE5\x8E\x9F\xE7\x94\x9F\xEF\xBC\x88" "100% \xC2\xB7 \xE6\x9C\xAA\xE5\xBC\x80\xE5\x90\xAF\xE8\xB6\x85\xE5\x88\x86\xEF\xBC\x89";
+                else if (isZhTw) g_menuScaleLabel = "\xE6\xB8\xB2\xE6\x9F\x93\xE6\xAF\x94\xE4\xBE\x8B\xEF\xBC\x9A\xE5\x8E\x9F\xE7\x94\x9F\xEF\xBC\x88" "100% \xC2\xB7 \xE6\x9C\xAA\xE9\x96\x8B\xE5\x95\x9F\xE8\xB6\x85\xE5\x88\x86\xEF\xBC\x89";
+                else             g_menuScaleLabel = "Render Scale: Native (100% - Upscaling Off)";
+            }
+
+            EngineMenuItem scaleItem = *item;
+            scaleItem.label.count = static_cast<int64_t>(g_menuScaleLabel.size());
+            scaleItem.label.data  = g_menuScaleLabel.c_str();
+            scaleItem.id          = 6;
+            scaleItem.slider_val  = -1.0;
+            scaleItem.enabled     = 1;
+            scaleItem.selectable  = 1;
+            scaleItem.is_disabled = (curB == UpscalerBackend::Off) ? 1 : 0;
+            g_origMenuAddItem(ctx, arr, &scaleItem);
+            return;
+        }
+    }
+    g_origMenuAddItem(ctx, arr, item);
+}
+
+void Detour_HandleMenuUpDown(void* ctx, int64_t delta) {
+    const auto& offs = Offsets();
+    auto* pagePtr = ExePtrOrNull<int64_t>(offs.current_menu_page);
+    auto* selPtr  = ExePtrOrNull<int64_t>(offs.gfx_selected_id);
+    auto* maskPtr = ExePtrOrNull<uint32_t>(offs.gfx_visible_mask);
+    if (offs.menu_ready && pagePtr && selPtr && maskPtr && *pagePtr == offs.gfx_page_id && (delta == 1 || delta == -1)) {
+        auto& st = State();
+        bool dlssAvail = false, fsr4Avail = false, upscalerOn = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mtx);
+            dlssAvail = st.dlss_available;
+            fsr4Avail = st.fsr4_available;
+            upscalerOn = (st.upscaler.backend != UpscalerBackend::Off);
+        }
+        if (dlssAvail || fsr4Avail) {
+            uint32_t mask = (*maskPtr) | (upscalerOn ? 0x40u : 0x00u);
+            if (mask != 0) {
+                int64_t sel = *selPtr;
+                for (int tries = 0; tries < 7; ++tries) {
+                    sel = (sel + delta + 7) % 7;
+                    if (mask & (1u << sel)) {
+                        *selPtr = sel;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if (g_origMenuUpDown) g_origMenuUpDown(ctx, delta);
+}
+
+void Detour_HandleMenuLeftRight(void* ctx, int64_t delta) {
+    const auto& offs = Offsets();
+    auto* pagePtr = ExePtrOrNull<int64_t>(offs.current_menu_page);
+    auto* selPtr  = ExePtrOrNull<int64_t>(offs.gfx_selected_id);
+    if (offs.menu_ready && pagePtr && selPtr && *pagePtr == offs.gfx_page_id && (*selPtr == 5 || *selPtr == 6)) {
+        auto& st = State();
+        bool hasDl = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mtx);
+            hasDl = st.dlss_available || st.fsr4_available;
+        }
+        if (hasDl) {
+            CycleMenuItemAction(*selPtr, delta);
+            return;
+        }
+    }
+    if (g_origMenuLeftRight) g_origMenuLeftRight(ctx, delta);
+}
+
+void Detour_HandleMenuConfirm(void* ctx) {
+    const auto& offs = Offsets();
+    auto* pagePtr = ExePtrOrNull<int64_t>(offs.current_menu_page);
+    auto* selPtr  = ExePtrOrNull<int64_t>(offs.gfx_selected_id);
+    if (offs.menu_ready && pagePtr && selPtr && *pagePtr == offs.gfx_page_id && (*selPtr == 5 || *selPtr == 6)) {
+        auto& st = State();
+        bool hasDl = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mtx);
+            hasDl = st.dlss_available || st.fsr4_available;
+        }
+        if (hasDl) {
+            CycleMenuItemAction(*selPtr, +1);
+            return;
+        }
+    }
+    if (g_origMenuConfirm) g_origMenuConfirm(ctx);
+}
 
 uint32_t g_lastMainViewEngineFrame = 0xFFFFFFFFu;
 bool g_hasCurrMainView = false;
@@ -51,7 +385,7 @@ float Halton(uint32_t index, uint32_t base) {
 ID3D12GraphicsCommandList* GetActiveEngineCmdList() {
     auto* d3dCtxPtr = ExePtrOrNull<uint8_t*>(Offsets().d3d_context_ptr);
     if (!d3dCtxPtr || !*d3dCtxPtr) return nullptr;
-    return *reinterpret_cast<ID3D12GraphicsCommandList**>(*d3dCtxPtr + 0x20);
+    return *reinterpret_cast<ID3D12GraphicsCommandList**>(*d3dCtxPtr + Offsets().d3d_cmdlist_offset);
 }
 
 Vector4 QuatMul(const Vector4& a, const Vector4& b) {
@@ -129,31 +463,43 @@ void Detour_ComputeGraphicsSettings(
     auto& st = State();
     std::lock_guard<std::mutex> lock(st.mtx);
     const auto& ov = st.gfx_overrides;
-    if (ov.ocean_count)            outSettings->ocean_count = *ov.ocean_count;
-    if (ov.volumetric_fog_size)    outSettings->volumetric_fog_size = *ov.volumetric_fog_size;
-    if (ov.reflection_width)       outSettings->reflection_width = *ov.reflection_width;
-    if (ov.reflection_height)      outSettings->reflection_height = *ov.reflection_height;
-    if (ov.reflection_count)       outSettings->reflection_count = *ov.reflection_count;
-    if (ov.omni_shadow_resolution) outSettings->omni_shadow_resolution = *ov.omni_shadow_resolution;
-    if (ov.spot_shadow_resolution) outSettings->spot_shadow_resolution = *ov.spot_shadow_resolution;
-    if (ov.soft_shadows)           outSettings->soft_shadows = *ov.soft_shadows ? 1 : 0;
-    if (ov.msaa)                   outSettings->msaa = *ov.msaa ? 1 : 0;
-    if (ov.evsm_size)              outSettings->evsm_size = *ov.evsm_size;
-    if (ov.shadow_size)            outSettings->shadow_size = *ov.shadow_size;
-    if (ov.shore_and_fft_size)     outSettings->shore_and_fft_size = *ov.shore_and_fft_size;
-    if (ov.enable_ao)              outSettings->enable_ao = *ov.enable_ao ? 1 : 0;
-    if (ov.enable_local_shadows)   outSettings->enable_local_shadows = *ov.enable_local_shadows ? 1 : 0;
-    if (ov.enable_bloom)           outSettings->enable_bloom = *ov.enable_bloom ? 1 : 0;
-    if (ov.enable_fxaa)            outSettings->enable_fxaa = *ov.enable_fxaa ? 1 : 0;
+    const auto& L = Offsets().gs_layout;
+    auto* base = reinterpret_cast<uint8_t*>(outSettings);
+    auto wrI64 = [&](int32_t off, int64_t v)  { if (off >= 0) std::memcpy(base + off, &v, 8); };
+    auto wrI32 = [&](int32_t off, int32_t v)  { if (off >= 0) std::memcpy(base + off, &v, 4); };
+    auto wrU8  = [&](int32_t off, uint8_t v)  { if (off >= 0) std::memcpy(base + off, &v, 1); };
+    auto rdI64 = [&](int32_t off) -> int64_t  { int64_t v = 0; if (off >= 0) std::memcpy(&v, base + off, 8); return v; };
+    auto rdI32 = [&](int32_t off) -> int32_t  { int32_t v = 0; if (off >= 0) std::memcpy(&v, base + off, 4); return v; };
+    auto rdU8  = [&](int32_t off) -> uint8_t  { uint8_t v = 0; if (off >= 0) std::memcpy(&v, base + off, 1); return v; };
 
-    SS_LOG_INFO("ComputeGraphicsSettings(mode=%u, rt=%lldx%lld) -> msaa=%u fxaa=%u refl=%lldx%lldx%lld fog=%dx%dx%d shadow=%d evsm=%d fft=%d ocean=%lld",
-        (unsigned)mode, (long long)rtW, (long long)rtH,
-        (unsigned)outSettings->msaa, (unsigned)outSettings->enable_fxaa,
-        (long long)outSettings->reflection_width, (long long)outSettings->reflection_height,
-        (long long)outSettings->reflection_count,
-        outSettings->volumetric_fog_size.x, outSettings->volumetric_fog_size.y, outSettings->volumetric_fog_size.z,
-        outSettings->shadow_size, outSettings->evsm_size, outSettings->shore_and_fft_size,
-        (long long)outSettings->ocean_count);
+    if (ov.ocean_count)            wrI64(L.ocean_count, *ov.ocean_count);
+    if (ov.volumetric_fog_size && L.volumetric_fog_size >= 0)
+        std::memcpy(base + L.volumetric_fog_size, &(*ov.volumetric_fog_size), sizeof(Vector3i));
+    if (ov.reflection_width)       wrI64(L.reflection_width, *ov.reflection_width);
+    if (ov.reflection_height)      wrI64(L.reflection_height, *ov.reflection_height);
+    if (ov.reflection_count)       wrI64(L.reflection_count, *ov.reflection_count);
+    if (ov.omni_shadow_resolution) wrI64(L.omni_shadow_resolution, *ov.omni_shadow_resolution);
+    if (ov.spot_shadow_resolution) wrI64(L.spot_shadow_resolution, *ov.spot_shadow_resolution);
+    if (ov.soft_shadows)           wrU8(L.soft_shadows, *ov.soft_shadows ? 1 : 0);
+    if (ov.msaa)                   wrU8(L.msaa, *ov.msaa ? 1 : 0);
+    if (ov.evsm_size)              wrI32(L.evsm_size, *ov.evsm_size);
+    if (ov.shadow_size)            wrI32(L.shadow_size, *ov.shadow_size);
+    if (ov.shore_and_fft_size)     wrI32(L.shore_and_fft_size, *ov.shore_and_fft_size);
+    if (ov.enable_ao)              wrU8(L.enable_ao, *ov.enable_ao ? 1 : 0);
+    if (ov.enable_local_shadows)   wrU8(L.enable_local_shadows, *ov.enable_local_shadows ? 1 : 0);
+    if (ov.enable_bloom)           wrU8(L.enable_bloom, *ov.enable_bloom ? 1 : 0);
+    if (ov.enable_fxaa)            wrU8(L.enable_fxaa, *ov.enable_fxaa ? 1 : 0);
+
+    Vector3i fog = {};
+    if (L.volumetric_fog_size >= 0) std::memcpy(&fog, base + L.volumetric_fog_size, sizeof(fog));
+    SS_LOG_INFO("ComputeGraphicsSettings(mode=%u, rt=%lldx%lld, rtti=%d) -> msaa=%u fxaa=%u refl=%lldx%lldx%lld fog=%dx%dx%d shadow=%d evsm=%d fft=%d ocean=%lld",
+        (unsigned)mode, (long long)rtW, (long long)rtH, L.reflected ? 1 : 0,
+        (unsigned)rdU8(L.msaa), (unsigned)rdU8(L.enable_fxaa),
+        (long long)rdI64(L.reflection_width), (long long)rdI64(L.reflection_height),
+        (long long)rdI64(L.reflection_count),
+        fog.x, fog.y, fog.z,
+        rdI32(L.shadow_size), rdI32(L.evsm_size), rdI32(L.shore_and_fft_size),
+        (long long)rdI64(L.ocean_count));
 }
 
 void Detour_PopulateBindViewpointC(
@@ -337,8 +683,38 @@ bool InstallEngineHooks() {
         reinterpret_cast<void*>(&Detour_RenderFrame),
         reinterpret_cast<void**>(&g_origRenderFrame));
 
-    SS_LOG_INFO("EngineHooks installed: compute_gfx=%d bind_vp=%d eval_cam=%d render_frame=%d",
-        ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0);
+    bool okMenuAdd = false, okMenuLR = false, okMenuUD = false, okMenuConf = false;
+    if (offs.menu_ready) {
+        okMenuAdd = g_hookMenuAddItem.Install(
+            ExePtrOrNull<void>(offs.fn_array_add_menu_item),
+            reinterpret_cast<void*>(&Detour_ArrayAddMenuItem),
+            reinterpret_cast<void**>(&g_origMenuAddItem));
+        okMenuLR = g_hookMenuLeftRight.Install(
+            ExePtrOrNull<void>(offs.fn_handle_menu_left_right),
+            reinterpret_cast<void*>(&Detour_HandleMenuLeftRight),
+            reinterpret_cast<void**>(&g_origMenuLeftRight));
+        okMenuUD = g_hookMenuUpDown.Install(
+            ExePtrOrNull<void>(offs.fn_handle_menu_up_down),
+            reinterpret_cast<void*>(&Detour_HandleMenuUpDown),
+            reinterpret_cast<void**>(&g_origMenuUpDown));
+        if (offs.fn_handle_menu_confirm) {
+            okMenuConf = g_hookMenuConfirm.Install(
+                ExePtrOrNull<void>(offs.fn_handle_menu_confirm),
+                reinterpret_cast<void*>(&Detour_HandleMenuConfirm),
+                reinterpret_cast<void**>(&g_origMenuConfirm));
+        }
+        if (!okMenuAdd || !okMenuLR || !okMenuUD) {
+            g_hookMenuConfirm.Uninstall();
+            g_hookMenuUpDown.Uninstall();
+            g_hookMenuLeftRight.Uninstall();
+            g_hookMenuAddItem.Uninstall();
+            SS_LOG_WARN("Native Graphics Menu hooks partially failed; disabled menu integration gracefully");
+        }
+    }
+
+    SS_LOG_INFO("EngineHooks installed: compute_gfx=%d bind_vp=%d eval_cam=%d render_frame=%d | menu(add=%d lr=%d ud=%d conf=%d)",
+        ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0,
+        okMenuAdd ? 1 : 0, okMenuLR ? 1 : 0, okMenuUD ? 1 : 0, okMenuConf ? 1 : 0);
     if (!ok1 || !ok2 || !ok4) {
         SS_LOG_ERR("Core hook installation failed; uninstalling all hooks for safe passthrough");
         UninstallEngineHooks();
@@ -350,6 +726,10 @@ bool InstallEngineHooks() {
 }
 
 void UninstallEngineHooks() {
+    g_hookMenuConfirm.Uninstall();
+    g_hookMenuUpDown.Uninstall();
+    g_hookMenuLeftRight.Uninstall();
+    g_hookMenuAddItem.Uninstall();
     g_hookRenderFrame.Uninstall();
     g_hookEvalCamera.Uninstall();
     g_hookBindViewpoint.Uninstall();
@@ -390,6 +770,7 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
 
             std::lock_guard<std::mutex> lock(st.mtx);
             st.upscaler.backend = iniCopy.backend;
+            st.upscaler.quality_tier = iniCopy.quality_tier.empty() ? "quality" : iniCopy.quality_tier;
             st.upscaler.render_w = (iniCopy.backend != UpscalerBackend::Off) ? rw : 0;
             st.upscaler.render_h = (iniCopy.backend != UpscalerBackend::Off) ? rh : 0;
             st.upscaler.dlss_preset = iniCopy.dlss_preset;
@@ -427,7 +808,7 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
         }
     }
 
-    // 0b. Optional live hotkeys (F10: Toggle Upscaler On/Off, F11: Cycle DLSS M -> FSR 4 -> FSR 3.1 -> Off)
+    // 0b. Optional live hotkeys (F10: Toggle Upscaler On/Off, F11: Cycle available DL upscalers DLSS -> FSR 4 -> Off)
     {
         static bool prevF10 = false;
         static bool prevF11 = false;
@@ -484,11 +865,20 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
                     int64_t dispW = dwPtr ? *dwPtr : 0;
                     int64_t dispH = dhPtr ? *dhPtr : 0;
                     std::lock_guard<std::mutex> lock(st.mtx);
-                    UpscalerBackend nextB = UpscalerBackend::DLSS;
-                    if (st.upscaler.backend == UpscalerBackend::DLSS) nextB = UpscalerBackend::FSR4;
-                    else if (st.upscaler.backend == UpscalerBackend::FSR4) nextB = UpscalerBackend::FSR31;
-                    else if (st.upscaler.backend == UpscalerBackend::FSR31) nextB = UpscalerBackend::Off;
-                    else nextB = UpscalerBackend::DLSS;
+                    // Cycle strictly across available deep-learning upscalers: DLSS -> FSR 4 -> Off
+                    UpscalerBackend order[3] = { UpscalerBackend::DLSS, UpscalerBackend::FSR4, UpscalerBackend::Off };
+                    int curIdx = 2;
+                    for (int i = 0; i < 3; ++i) {
+                        if (order[i] == st.upscaler.backend) { curIdx = i; break; }
+                    }
+                    UpscalerBackend nextB = UpscalerBackend::Off;
+                    for (int step = 1; step <= 3; ++step) {
+                        UpscalerBackend cand = order[(curIdx + step) % 3];
+                        if (cand == UpscalerBackend::DLSS && !st.dlss_available) continue;
+                        if (cand == UpscalerBackend::FSR4 && !st.fsr4_available) continue;
+                        nextB = cand;
+                        break;
+                    }
 
                     st.upscaler.backend = nextB;
                     if (nextB == UpscalerBackend::Off) {

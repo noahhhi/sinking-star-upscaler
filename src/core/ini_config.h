@@ -52,6 +52,64 @@ inline void ComputeQualityResolution(const std::string& quality, int64_t dispW, 
     if (outH < 180) outH = 180;
 }
 
+inline bool SaveUpscalerIniConfig(HMODULE selfModule, UpscalerBackend backend, const std::string& qualityTier,
+                                  const std::string& dlssPreset, float sharpness, bool autoMipBias,
+                                  float mipLodBias, float reactiveScale, float depthReactiveScale,
+                                  int8_t gfxMode, bool hotkeysEnabled) {
+    std::filesystem::path iniPath;
+    {
+        auto& st = State();
+        if (!st.startup_ini.ini_path.empty()) {
+            iniPath = std::filesystem::path(st.startup_ini.ini_path);
+        }
+    }
+    if (iniPath.empty() && selfModule) {
+        wchar_t modPath[MAX_PATH] = {};
+        if (GetModuleFileNameW(selfModule, modPath, MAX_PATH) > 0) {
+            iniPath = std::filesystem::path(modPath).parent_path() / L"sinking_star_upscaler.ini";
+        }
+    }
+    if (iniPath.empty()) return false;
+
+    const char* modeStr = "off";
+    if (backend == UpscalerBackend::DLSS) modeStr = "dlss";
+    else if (backend == UpscalerBackend::FSR4) modeStr = "fsr4";
+    else if (backend == UpscalerBackend::FSR31) modeStr = "fsr31";
+
+    const char* presetStr = "keep";
+    if (gfxMode == 1) presetStr = "low";
+    else if (gfxMode == 2) presetStr = "medium";
+    else if (gfxMode == 3) presetStr = "balanced";
+    else if (gfxMode == 4) presetStr = "quality";
+
+    std::ofstream out(iniPath, std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    out << "# Order of the Sinking Star Upscaler Mod Configuration\n";
+    out << "# Auto-saved from in-game Graphics Menu (never touches game saves)\n\n";
+    out << "[General]\n";
+    out << "enabled = true\n";
+    out << "hotkeys_enabled = " << (hotkeysEnabled ? "true" : "false") << "\n";
+    out << "apply_delay_frames = 20\n\n";
+    out << "[Graphics]\n";
+    out << "preset = " << presetStr << "\n";
+    out << "msaa = " << (backend != UpscalerBackend::Off ? "off" : "auto") << "\n";
+    out << "fxaa = " << (backend != UpscalerBackend::Off ? "off" : "auto") << "\n\n";
+    out << "[Upscaler]\n";
+    out << "mode = " << modeStr << "\n";
+    out << "quality = " << (qualityTier.empty() ? "quality" : qualityTier) << "\n";
+    out << "dlss_preset = " << (dlssPreset.empty() ? "M" : dlssPreset) << "\n";
+    out << "sharpness = " << sharpness << "\n";
+    if (autoMipBias) out << "mip_lod_bias = auto\n";
+    else out << "mip_lod_bias = " << mipLodBias << "\n";
+    out << "reactive_scale = " << reactiveScale << "\n";
+    out << "depth_reactive_scale = " << depthReactiveScale << "\n";
+    out.flush();
+    SS_LOG_INFO("IniConfig saved '%s': mode=%s quality=%s preset=%s",
+        iniPath.string().c_str(), modeStr, qualityTier.c_str(), presetStr);
+    return true;
+}
+
 inline bool LoadStartupIniConfig(HMODULE selfModule) {
     std::filesystem::path iniPath;
 
