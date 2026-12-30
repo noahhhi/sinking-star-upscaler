@@ -19,10 +19,13 @@ public:
 
 private:
     void ServerThread();
+    void TcpServerThread();
     std::string HandleRequest(const std::string& reqLine);
 
     std::atomic<bool> running_{false};
     std::thread thread_;
+    std::thread tcp_thread_;
+    uintptr_t listen_sock_ = ~uintptr_t(0);
 };
 
 } // namespace ss

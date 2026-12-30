@@ -1,5 +1,6 @@
 #include "config.h"
 #include "engine_hooks.h"
+#include "engine_resolver.h"
 #include "engine_rvas.h"
 #include "frame_capture.h"
 #include "gpu_profiler.h"
@@ -439,6 +440,30 @@ HRESULT STDMETHODCALLTYPE Hook_CreateGraphicsPipelineState(
                     SS_LOG_INFO("Tagged Graphics PSO=%p tag=%u rtv0=%d (hash=0x%016llx)",
                         *ppPSO, (unsigned)info.tag, (int)info.rtv0_format, (unsigned long long)h);
                 }
+            } else if (pDesc->NumRenderTargets == 1 &&
+                       pDesc->RTVFormats[0] == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+                       !pDesc->DepthStencilState.DepthEnable &&
+                       pDesc->InputLayout.NumElements == 0) {
+                // Version-agnostic fallback if a future Steam update recompiles hdr_to_ldr / fxaa / blit!
+                const char* bc = reinterpret_cast<const char*>(pDesc->PS.pShaderBytecode);
+                size_t bsz = pDesc->PS.BytecodeLength;
+                auto hasNeedle = [&](const char* needle) -> bool {
+                    size_t n = std::strlen(needle);
+                    if (n == 0 || bsz < n) return false;
+                    for (size_t i = 0; i + n <= bsz; ++i) {
+                        if (bc[i] == needle[0] && std::memcmp(bc + i, needle, n) == 0) return true;
+                    }
+                    return false;
+                };
+                if (hasNeedle("bloom_intensity") || hasNeedle("scotopic_vision") || hasNeedle("tone_mapper")) {
+                    info.bucket = ss::PassBucket::HdrToLdr;
+                    info.tag = ss::ShaderTag::HdrToLdr;
+                    SS_LOG_INFO("Fallback-tagged HdrToLdr PSO=%p (hash=0x%016llx)", *ppPSO, (unsigned long long)h);
+                } else if (hasNeedle("fxaa") || hasNeedle("FXAA")) {
+                    info.bucket = ss::PassBucket::FXAA;
+                    info.tag = ss::ShaderTag::Fxaa;
+                    SS_LOG_INFO("Fallback-tagged Fxaa PSO=%p (hash=0x%016llx)", *ppPSO, (unsigned long long)h);
+                }
             } else if (pDesc->NumRenderTargets == 0 && pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
                 info.bucket = ss::PassBucket::DepthPrePass;
             } else if (pDesc->NumRenderTargets > 0 && pDesc->RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT) {
@@ -633,8 +658,9 @@ void HandleFrameCaptureIfRequested(IDXGISwapChain3* sc) {
     }
 
     if (incHdr && st.build_verified) {
-        auto* mainColor = ss::ExePtr<ss::ColorTarget>(ss::rva::kMainColorTarget);
-        auto* lum = ss::ExePtr<ss::Luminance>(ss::rva::kSceneLuminance);
+        const auto& offs = ss::Offsets();
+        auto* mainColor = ss::ExePtrOrNull<ss::ColorTarget>(offs.main_color_target);
+        auto* lum = ss::ExePtrOrNull<ss::Luminance>(offs.scene_luminance);
         if (mainColor && mainColor->resolved_texture && mainColor->resolved_texture->resource_handle) {
             char hdrName[512];
             std::snprintf(hdrName, sizeof(hdrName), "%s\\%s_%04d_hdr.png", outDir.c_str(), tag.c_str(), idx);
@@ -850,6 +876,7 @@ static void EnsureModInitialized() {
     int expected = 0;
     if (g_initState.compare_exchange_strong(expected, 1)) {
         LoadSystemDxgi();
+        ss::State().self_module = g_selfModule;
         ss::Logger::Instance().Init();
         SS_LOG_INFO("SinkingStar dxgi.dll lazy init (PID=%lu, sysDxgi=%p)", GetCurrentProcessId(), (void*)g_sysDxgi);
         ss::LoadStartupIniConfig(g_selfModule);

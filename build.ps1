@@ -31,7 +31,7 @@ Write-Host "Compiling build\dxgi.dll with llvm-mingw Clang 23.1.2..."
     -shared `
     -static-libgcc -static-libstdc++ "-Wl,-Bstatic" -lpthread "-Wl,-Bdynamic" `
     @sources "src\core\dxgi_exports.def" `
-    -ldxguid -luser32 -ladvapi32 -lgdi32 `
+    -ldxguid -luser32 -ladvapi32 -lgdi32 -lws2_32 `
     -o "build\dxgi.dll"
 
 if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }

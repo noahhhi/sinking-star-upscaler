@@ -16,13 +16,18 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from ctypes import wintypes
 import json
 import os
+import socket
 import sys
 import threading
 import time
 from typing import Any
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:  # pragma: no cover - Linux / SteamOS uses TCP loopback transport
+    wintypes = None  # type: ignore[assignment]
 
 try:
     import pywintypes
@@ -37,7 +42,10 @@ except ImportError:  # pragma: no cover - fallback when pywin32 is unavailable
     HAS_PYWIN32 = False
 
 
-DEFAULT_PIPE_NAME = os.environ.get("SINKING_STAR_IPC_PIPE", r"\\.\pipe\SinkingStarModIPC")
+DEFAULT_PIPE_NAME = os.environ.get(
+    "SINKING_STAR_IPC_PIPE",
+    r"\\.\pipe\SinkingStarModIPC" if os.name == "nt" else "tcp://127.0.0.1:38917",
+)
 
 # Win32 error constants
 ERROR_FILE_NOT_FOUND = 2
@@ -289,8 +297,19 @@ class SinkingStarIPC:
         self.retry_interval = float(retry_interval)
         self.max_retries = int(max_retries)
         self.persistent = bool(persistent)
-        self._use_pywin32 = bool(use_pywin32 and HAS_PYWIN32)
-        self._ctypes_fallback = None if self._use_pywin32 else _CtypesPipeTransport()
+        self._is_tcp = pipe_name.startswith("tcp://")
+        self._tcp_host = "127.0.0.1"
+        self._tcp_port = 38917
+        if self._is_tcp:
+            hp = pipe_name[len("tcp://"):]
+            if ":" in hp:
+                h_part, p_part = hp.rsplit(":", 1)
+                self._tcp_host = h_part or "127.0.0.1"
+                self._tcp_port = int(p_part)
+            elif hp:
+                self._tcp_host = hp
+        self._use_pywin32 = bool(not self._is_tcp and use_pywin32 and HAS_PYWIN32)
+        self._ctypes_fallback = None if (self._is_tcp or self._use_pywin32) else _CtypesPipeTransport()
 
         self._handle: Any = None
         self._rx_buffer = bytearray()
@@ -318,6 +337,10 @@ class SinkingStarIPC:
         return None
 
     def _open_handle_once(self) -> Any:
+        if self._is_tcp:
+            sock = socket.create_connection((self._tcp_host, self._tcp_port), timeout=min(2.0, max(0.2, self.connect_timeout)))
+            sock.settimeout(self.io_timeout)
+            return sock
         if self._use_pywin32:
             return win32file.CreateFile(
                 self.pipe_name,
@@ -345,7 +368,9 @@ class SinkingStarIPC:
         if handle is None:
             return
         try:
-            if self._use_pywin32:
+            if self._is_tcp:
+                handle.close()
+            elif self._use_pywin32:
                 win32file.CloseHandle(handle)
             else:
                 assert self._ctypes_fallback is not None
@@ -371,6 +396,11 @@ class SinkingStarIPC:
                     last_exc = exc
                     winerr = self._extract_winerror(exc)
                     now = time.monotonic()
+                    if self._is_tcp:
+                        if now >= deadline:
+                            break
+                        time.sleep(min(self.retry_interval, max(0.02, deadline - now)))
+                        continue
                     if now >= deadline or (winerr is not None and winerr not in TRANSIENT_PIPE_ERRORS):
                         break
                     remaining_ms = int(max(1.0, min(250.0, (deadline - now) * 1000.0)))
@@ -396,6 +426,19 @@ class SinkingStarIPC:
             self._close_raw_handle(h)
 
     def _exchange_line_on_handle(self, handle: Any, line_bytes: bytes, rx_buf: bytearray) -> bytes:
+        if self._is_tcp:
+            handle.sendall(line_bytes)
+            while True:
+                nl_idx = rx_buf.find(b"\n")
+                if nl_idx != -1:
+                    raw_line = bytes(rx_buf[:nl_idx]).rstrip(b"\r")
+                    del rx_buf[: nl_idx + 1]
+                    return raw_line
+                data = handle.recv(65536)
+                if not data:
+                    raise IPCConnectionError("TCP IPC closed by server before newline terminator")
+                rx_buf.extend(data)
+
         if self._use_pywin32:
             win32file.WriteFile(handle, line_bytes)
             try:

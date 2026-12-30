@@ -1,11 +1,16 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "ipc_server.h"
 #include "config.h"
+#include "engine_resolver.h"
 #include "engine_rvas.h"
 #include "gpu_profiler.h"
 #include "logger.h"
 
 #include <nlohmann/json.hpp>
 #include <cmath>
+#include <cstdlib>
 
 using json = nlohmann::json;
 
@@ -62,6 +67,7 @@ UpscalerBackend StrToBackend(const std::string& s) {
 void IpcServer::Start() {
     if (running_.exchange(true)) return;
     thread_ = std::thread(&IpcServer::ServerThread, this);
+    tcp_thread_ = std::thread(&IpcServer::TcpServerThread, this);
 }
 
 void IpcServer::Stop() {
@@ -69,7 +75,93 @@ void IpcServer::Stop() {
     // Wake up ConnectNamedPipe by connecting briefly
     HANDLE h = CreateFileW(L"\\\\.\\pipe\\SinkingStarModIPC", GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (listen_sock_ != ~uintptr_t(0)) {
+        closesocket(static_cast<SOCKET>(listen_sock_));
+        listen_sock_ = ~uintptr_t(0);
+    }
     if (thread_.joinable()) thread_.join();
+    if (tcp_thread_.joinable()) tcp_thread_.join();
+}
+
+void IpcServer::TcpServerThread() {
+    int port = State().startup_ini.ipc_tcp_port;
+    char envBuf[32] = {};
+    if (GetEnvironmentVariableA("SINKING_STAR_IPC_PORT", envBuf, sizeof(envBuf)) > 0) {
+        port = std::atoi(envBuf);
+    }
+    if (port <= 0 || port > 65535) return;
+
+    WSADATA wsa = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        SS_LOG_WARN("IpcServer(TCP): WSAStartup failed");
+        return;
+    }
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) {
+        WSACleanup();
+        return;
+    }
+
+    int opt = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<u_short>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(ls, 4) == SOCKET_ERROR) {
+        SS_LOG_WARN("IpcServer(TCP): bind/listen 127.0.0.1:%d failed err=%d", port, WSAGetLastError());
+        closesocket(ls);
+        WSACleanup();
+        return;
+    }
+
+    listen_sock_ = static_cast<uintptr_t>(ls);
+    SS_LOG_INFO("IpcServer(TCP): listening on 127.0.0.1:%d (Proton/SteamOS compatible)", port);
+
+    while (running_.load()) {
+        SOCKET cs = accept(ls, nullptr, nullptr);
+        if (cs == INVALID_SOCKET) {
+            if (!running_.load()) break;
+            Sleep(10);
+            continue;
+        }
+        std::string buffer;
+        char chunk[4096];
+        int n = 0;
+        while ((n = recv(cs, chunk, sizeof(chunk), 0)) > 0) {
+            buffer.append(chunk, static_cast<size_t>(n));
+            size_t nl = 0;
+            while ((nl = buffer.find('\n')) != std::string::npos) {
+                std::string line = buffer.substr(0, nl);
+                buffer.erase(0, nl + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+
+                std::string resp = HandleRequest(line);
+                resp.push_back('\n');
+                const char* ptr = resp.data();
+                int rem = static_cast<int>(resp.size());
+                while (rem > 0) {
+                    int sent = send(cs, ptr, rem, 0);
+                    if (sent <= 0) break;
+                    ptr += sent;
+                    rem -= sent;
+                }
+            }
+        }
+        closesocket(cs);
+    }
+
+    if (listen_sock_ != ~uintptr_t(0)) {
+        closesocket(static_cast<SOCKET>(listen_sock_));
+        listen_sock_ = ~uintptr_t(0);
+    }
+    WSACleanup();
+    SS_LOG_INFO("IpcServer(TCP): stopped");
 }
 
 void IpcServer::ServerThread() {
@@ -133,6 +225,7 @@ std::string IpcServer::HandleRequest(const std::string& reqLine) {
                 {"data", {
                     {"pid", GetCurrentProcessId()},
                     {"build_verified", st.build_verified},
+                    {"resolution_mode", st.resolution_mode},
                     {"pe_timestamp", st.pe_timestamp},
                     {"frame", st.frame_counter.load()}
                 }}
@@ -155,19 +248,21 @@ std::string IpcServer::HandleRequest(const std::string& reqLine) {
             json camJson = nullptr;
 
             if (st.build_verified) {
-                dispW = *ExePtr<int64_t>(rva::kDisplayWidth);
-                dispH = *ExePtr<int64_t>(rva::kDisplayHeight);
-                auto* mainColor = ExePtr<ColorTarget>(rva::kMainColorTarget);
+                const auto& offs = Offsets();
+                if (auto* p = ExePtrOrNull<int64_t>(offs.display_width)) dispW = *p;
+                if (auto* p = ExePtrOrNull<int64_t>(offs.display_height)) dispH = *p;
+                auto* mainColor = ExePtrOrNull<ColorTarget>(offs.main_color_target);
                 if (mainColor && mainColor->resolved_texture) {
                     rtW = mainColor->resolved_texture->width;
                     rtH = mainColor->resolved_texture->height;
                 }
-                auto* lum = ExePtr<Luminance>(rva::kSceneLuminance);
-                if (lum) exposure = lum->exposure;
-                gs = *ExePtr<GraphicsSettings>(rva::kActiveGraphicsSettings);
+                if (auto* lum = ExePtrOrNull<Luminance>(offs.scene_luminance)) exposure = lum->exposure;
+                if (auto* pGs = ExePtrOrNull<GraphicsSettings>(offs.active_graphics_settings)) gs = *pGs;
 
-                uint8_t* gpEm = *ExePtr<uint8_t*>(rva::kGameplayEntityManagerPtr);
-                uint8_t* menuEm = *ExePtr<uint8_t*>(rva::kMenuEntityManagerPtr);
+                auto* gpEmPtr = ExePtrOrNull<uint8_t*>(offs.gameplay_em_ptr);
+                auto* menuEmPtr = ExePtrOrNull<uint8_t*>(offs.menu_em_ptr);
+                uint8_t* gpEm = gpEmPtr ? *gpEmPtr : nullptr;
+                uint8_t* menuEm = menuEmPtr ? *menuEmPtr : nullptr;
                 uint8_t* activeEm = gpEm ? gpEm : menuEm;
                 inGameplay = (gpEm != nullptr);
                 if (activeEm) {
@@ -322,8 +417,10 @@ std::string IpcServer::HandleRequest(const std::string& reqLine) {
                 return json{{"ok", false}, {"error", "switch_graphics_settings timed out"}}.dump();
             }
             GpuProfiler::Instance().ResetStats();
-            GraphicsSettings gs = *ExePtr<GraphicsSettings>(rva::kActiveGraphicsSettings);
-            auto* mainColor = ExePtr<ColorTarget>(rva::kMainColorTarget);
+            const auto& offs = Offsets();
+            GraphicsSettings gs = {};
+            if (auto* pGs = ExePtrOrNull<GraphicsSettings>(offs.active_graphics_settings)) gs = *pGs;
+            auto* mainColor = ExePtrOrNull<ColorTarget>(offs.main_color_target);
             int32_t rtW = (mainColor && mainColor->resolved_texture) ? mainColor->resolved_texture->width : 0;
             int32_t rtH = (mainColor && mainColor->resolved_texture) ? mainColor->resolved_texture->height : 0;
             return json{
@@ -500,7 +597,14 @@ std::string IpcServer::HandleRequest(const std::string& reqLine) {
             int vk = req.value("vk", 0);
             int holdMs = req.value("hold_ms", 80);
             if (vk <= 0) return json{{"ok", false}, {"error", "invalid vk"}}.dump();
-            WindowInfo* win = st.build_verified ? *ExePtr<WindowInfo*>(rva::kMainWindowPtr) : nullptr;
+            const auto& offs = Offsets();
+            WindowInfo* win = nullptr;
+            if (st.build_verified) {
+                if (auto* cw = ExePtrOrNull<WindowInfo*>(offs.current_window_ptr)) win = *cw;
+                if (!win) {
+                    if (auto* mw = ExePtrOrNull<WindowInfo*>(offs.main_window_ptr)) win = *mw;
+                }
+            }
             HWND hwnd = win ? win->handle : GetForegroundWindow();
             if (hwnd) {
                 UINT scan = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC);

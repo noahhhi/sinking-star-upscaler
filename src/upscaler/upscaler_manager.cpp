@@ -1,4 +1,5 @@
 #include "upscaler_manager.h"
+#include "core/engine_resolver.h"
 #include "core/engine_rvas.h"
 #include "core/gpu_profiler.h"
 #include "core/logger.h"
@@ -372,14 +373,21 @@ void UpscalerManager::CapturePreWaterColor(ID3D12GraphicsCommandList* cmdList) {
     if (!initialized_ || has_pre_water_this_frame_ || !cmdList || !st.build_verified) return;
     if (st.upscaler.backend == UpscalerBackend::Off) return;
 
-    auto* mainColor = ExePtr<ColorTarget>(rva::kMainColorTarget);
+    const auto& offs = Offsets();
+    auto* mainColor = ExePtrOrNull<ColorTarget>(offs.main_color_target);
     if (!mainColor || !mainColor->resolved_texture || !mainColor->resolved_texture->resource_handle) return;
 
     auto* colorTex = mainColor->resolved_texture;
     uint32_t rw = static_cast<uint32_t>(colorTex->width);
     uint32_t rh = static_cast<uint32_t>(colorTex->height);
-    uint32_t dw = static_cast<uint32_t>(*ExePtr<int64_t>(rva::kDisplayWidth));
-    uint32_t dh = static_cast<uint32_t>(*ExePtr<int64_t>(rva::kDisplayHeight));
+    auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+    auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+    uint32_t dw = (dwPtr && *dwPtr > 0) ? static_cast<uint32_t>(*dwPtr) : res_display_w_;
+    uint32_t dh = (dhPtr && *dhPtr > 0) ? static_cast<uint32_t>(*dhPtr) : res_display_h_;
+    if ((dw == 0 || dh == 0) && swap_chain_) {
+        DXGI_SWAP_CHAIN_DESC1 scd = {};
+        if (SUCCEEDED(swap_chain_->GetDesc1(&scd))) { dw = scd.Width; dh = scd.Height; }
+    }
     if (rw == 0 || rh == 0 || dw == 0 || dh == 0) return;
 
     std::lock_guard<std::mutex> lock(mtx_);
@@ -435,19 +443,30 @@ bool UpscalerManager::HandleHdrToLdrDraw(
         st.upscaler.reset_pending = false;
     }
 
-    auto* mainColor = ExePtr<ColorTarget>(rva::kMainColorTarget);
-    auto* mainDepth = ExePtr<DepthTarget>(rva::kMainDepthTarget);
-    auto* win = *ExePtr<WindowInfo*>(rva::kMainWindowPtr);
+    const auto& offs = Offsets();
+    auto* mainColor = ExePtrOrNull<ColorTarget>(offs.main_color_target);
+    auto* mainDepth = ExePtrOrNull<DepthTarget>(offs.main_depth_target);
+    WindowInfo* win = nullptr;
+    if (auto* cwPtr = ExePtrOrNull<WindowInfo*>(offs.current_window_ptr)) win = *cwPtr;
+    if (!win) {
+        if (auto* mwPtr = ExePtrOrNull<WindowInfo*>(offs.main_window_ptr)) win = *mwPtr;
+    }
     if (!mainColor || !mainColor->resolved_texture || !mainColor->resolved_texture->resource_handle) return false;
     if (!mainDepth || !mainDepth->resolved_texture || !mainDepth->resolved_texture->resource_handle) return false;
-    if (!win || !win->swap_chain) return false;
+    if (!swap_chain_) return false;
 
     auto* colorTex = mainColor->resolved_texture;
     auto* depthTex = mainDepth->resolved_texture;
     uint32_t rw = static_cast<uint32_t>(colorTex->width);
     uint32_t rh = static_cast<uint32_t>(colorTex->height);
-    uint32_t dw = static_cast<uint32_t>(*ExePtr<int64_t>(rva::kDisplayWidth));
-    uint32_t dh = static_cast<uint32_t>(*ExePtr<int64_t>(rva::kDisplayHeight));
+    auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+    auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+    uint32_t dw = (dwPtr && *dwPtr > 0) ? static_cast<uint32_t>(*dwPtr) : res_display_w_;
+    uint32_t dh = (dhPtr && *dhPtr > 0) ? static_cast<uint32_t>(*dhPtr) : res_display_h_;
+    if ((dw == 0 || dh == 0) && swap_chain_) {
+        DXGI_SWAP_CHAIN_DESC1 scd = {};
+        if (SUCCEEDED(swap_chain_->GetDesc1(&scd))) { dw = scd.Width; dh = scd.Height; }
+    }
     if (rw == 0 || rh == 0 || dw == 0 || dh == 0) return false;
 
     std::lock_guard<std::mutex> lock(mtx_);
@@ -717,7 +736,7 @@ bool UpscalerManager::HandleHdrToLdrDraw(
 
     // Bind native 4K SwapChain backbuffer SRGB RTV directly (matching hdr_to_ldr PSO rtv0 = RGBA8_SRGB)
     {
-        EngineTexture* bbTex = (bbIdx < 2) ? win->render_targets[bbIdx] : nullptr;
+        EngineTexture* bbTex = (win && bbIdx < 2) ? win->render_targets[bbIdx] : nullptr;
         bool texMatches = (bbTex && bbTex->resource_handle == sc_buffers_[bbIdx]);
         D3D12_RESOURCE_STATES bbState = texMatches ? bbTex->current_state : D3D12_RESOURCE_STATE_PRESENT;
         if (bbState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
@@ -730,10 +749,14 @@ bool UpscalerManager::HandleHdrToLdrDraw(
         };
         cmdList->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
 
-        float vpX = *ExePtr<float>(rva::kViewportOffsetX);
-        float vpY = *ExePtr<float>(rva::kViewportOffsetY);
-        float vpW = *ExePtr<float>(rva::kViewportWidth);
-        float vpH = *ExePtr<float>(rva::kViewportHeight);
+        auto* vpXPtr = ExePtrOrNull<float>(offs.viewport_offset_x);
+        auto* vpYPtr = ExePtrOrNull<float>(offs.viewport_offset_y);
+        auto* vpWPtr = ExePtrOrNull<float>(offs.viewport_width);
+        auto* vpHPtr = ExePtrOrNull<float>(offs.viewport_height);
+        float vpX = vpXPtr ? *vpXPtr : 0.0f;
+        float vpY = vpYPtr ? *vpYPtr : 0.0f;
+        float vpW = vpWPtr ? *vpWPtr : float(dw);
+        float vpH = vpHPtr ? *vpHPtr : float(dh);
         if (vpW < 1.0f || vpH < 1.0f) { vpX = 0.0f; vpY = 0.0f; vpW = float(dw); vpH = float(dh); }
 
         D3D12_VIEWPORT vp = { vpX, vpY, vpW, vpH, 0.0f, 1.0f };

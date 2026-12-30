@@ -1,4 +1,5 @@
 #include "ffx_fsr.h"
+#include "core/config.h"
 #include "core/logger.h"
 
 #include <fsr4/ffx_api_compat.h>
@@ -62,25 +63,56 @@ FfxApiResource MakeFfxResource(ID3D12Resource* res, uint32_t ffxState) {
 }
 
 std::wstring FindFfxDllPath() {
-    // 1. Check env override
+    // 1. Check explicit environment variable override
     wchar_t envBuf[MAX_PATH] = {};
     DWORD len = GetEnvironmentVariableW(L"SINKING_STAR_FFX_DLL", envBuf, MAX_PATH);
     if (len > 0 && len < MAX_PATH && fs::exists(envBuf)) return envBuf;
 
-    // 2. Check next to game exe
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    fs::path localDll = fs::path(exePath).parent_path() / L"amd_fidelityfx_upscaler_dx12.dll";
-    if (fs::exists(localDll)) return localDll.wstring();
-
-    // 3. Check local FSR 4.1.2 exact INT8 + FSR 3.1.5 dual-provider DLL on this machine
-    const wchar_t* candidates[] = {
-        L"C:\\Users\\noah_\\Documents\\Codex\\2026-11-12\\dmc5-upscaler-benchmark\\downloads\\fsr412\\exact\\amd_fidelityfx_upscaler_dx12.dll",
-        L"C:\\Users\\noah_\\Documents\\Codex\\2026-11-12\\fsr-tensor-port\\assets\\amd_fidelityfx_upscaler_dx12_4.1.2.4555.dll",
-    };
-    for (const auto* c : candidates) {
-        if (fs::exists(c)) return c;
+    // 2. Check explicit INI [Upscaler] ffx_dll_path
+    {
+        auto& st = State();
+        std::lock_guard<std::mutex> lock(st.mtx);
+        if (!st.startup_ini.ffx_dll_path.empty()) {
+            const std::string& p8 = st.startup_ini.ffx_dll_path;
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, p8.c_str(), -1, nullptr, 0);
+            if (wlen > 1) {
+                std::wstring wp(static_cast<size_t>(wlen - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, p8.c_str(), -1, wp.data(), wlen);
+                if (fs::exists(wp)) return wp;
+            }
+        }
     }
+
+    // 3. Check next to dxgi.dll (self module directory)
+    if (HMODULE selfMod = State().self_module) {
+        wchar_t modPath[MAX_PATH] = {};
+        if (GetModuleFileNameW(selfMod, modPath, MAX_PATH) > 0) {
+            fs::path baseDir = fs::path(modPath).parent_path();
+            const wchar_t* names[] = {
+                L"amd_fidelityfx_upscaler_dx12.dll",
+                L"amd_fidelityfx_dx12.dll",
+            };
+            for (const auto* nm : names) {
+                fs::path p = baseDir / nm;
+                if (fs::exists(p)) return p.wstring();
+            }
+        }
+    }
+
+    // 4. Check next to game exe
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        fs::path exeDir = fs::path(exePath).parent_path();
+        const wchar_t* names[] = {
+            L"amd_fidelityfx_upscaler_dx12.dll",
+            L"amd_fidelityfx_dx12.dll",
+        };
+        for (const auto* nm : names) {
+            fs::path p = exeDir / nm;
+            if (fs::exists(p)) return p.wstring();
+        }
+    }
+
     return L"";
 }
 

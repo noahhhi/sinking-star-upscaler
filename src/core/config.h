@@ -94,7 +94,9 @@ struct StartupIniConfig {
     bool enabled = true;
     bool hotkeys_enabled = true;
     int32_t apply_delay_frames = 15;
+    int32_t ipc_tcp_port = 38917; // Loopback TCP JSON-RPC port for Proton/SteamOS native tools (0 = disabled)
     std::string ini_path;
+    std::string ffx_dll_path;
 
     int8_t gfx_mode = -1;       // -1=keep, 1=Low, 2=Medium, 3=Balanced, 4=Quality
     int8_t msaa_override = -1;  // -1=auto, 0=off, 1=on
@@ -148,6 +150,8 @@ struct ModState {
     std::atomic<uint64_t> frame_counter{0};
     bool build_verified = false;
     uint32_t pe_timestamp = 0;
+    std::string resolution_mode = "uninitialized";
+    HMODULE self_module = nullptr;
     bool dlss_available = false;
     bool fsr31_available = false;
     bool fsr4_available = false;

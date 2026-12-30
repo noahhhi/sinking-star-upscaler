@@ -1,5 +1,6 @@
 #include "engine_hooks.h"
 #include "config.h"
+#include "engine_resolver.h"
 #include "engine_rvas.h"
 #include "gpu_profiler.h"
 #include "ini_config.h"
@@ -48,9 +49,9 @@ float Halton(uint32_t index, uint32_t base) {
 }
 
 ID3D12GraphicsCommandList* GetActiveEngineCmdList() {
-    uint8_t* d3dCtx = *ExePtr<uint8_t*>(rva::kD3DContextPtr);
-    if (!d3dCtx) return nullptr;
-    return *reinterpret_cast<ID3D12GraphicsCommandList**>(d3dCtx + 0x20);
+    auto* d3dCtxPtr = ExePtrOrNull<uint8_t*>(Offsets().d3d_context_ptr);
+    if (!d3dCtxPtr || !*d3dCtxPtr) return nullptr;
+    return *reinterpret_cast<ID3D12GraphicsCommandList**>(*d3dCtxPtr + 0x20);
 }
 
 Vector4 QuatMul(const Vector4& a, const Vector4& b) {
@@ -73,8 +74,10 @@ void ApplyCameraOverrideToActiveEM() {
     std::lock_guard<std::mutex> lock(st.mtx);
     if (!st.camera.enabled) return;
 
-    uint8_t* gpEm = *ExePtr<uint8_t*>(rva::kGameplayEntityManagerPtr);
-    uint8_t* menuEm = *ExePtr<uint8_t*>(rva::kMenuEntityManagerPtr);
+    auto* gpEmPtr = ExePtrOrNull<uint8_t*>(Offsets().gameplay_em_ptr);
+    auto* menuEmPtr = ExePtrOrNull<uint8_t*>(Offsets().menu_em_ptr);
+    uint8_t* gpEm = gpEmPtr ? *gpEmPtr : nullptr;
+    uint8_t* menuEm = menuEmPtr ? *menuEmPtr : nullptr;
     uint8_t* em = (st.camera.use_menu_em || !gpEm) ? menuEm : gpEm;
     if (!em) return;
 
@@ -183,11 +186,14 @@ void Detour_PopulateBindViewpointC(
 
         if (vk == ViewKind::MainView) {
             auto& st = State();
-            uint32_t engineFrame = *ExePtr<uint32_t>(rva::kFrameIndex);
-            auto* mainColor = ExePtr<ColorTarget>(rva::kMainColorTarget);
+            const auto& offs = Offsets();
+            auto* framePtr = ExePtrOrNull<uint32_t>(offs.frame_index);
+            uint32_t engineFrame = framePtr ? *framePtr : static_cast<uint32_t>(st.frame_counter.load());
+            auto* mainColor = ExePtrOrNull<ColorTarget>(offs.main_color_target);
             int32_t rtW = (mainColor && mainColor->resolved_texture) ? mainColor->resolved_texture->width : 0;
             int32_t rtH = (mainColor && mainColor->resolved_texture) ? mainColor->resolved_texture->height : 0;
-            int64_t dispW = *ExePtr<int64_t>(rva::kDisplayWidth);
+            auto* dispWPtr = ExePtrOrNull<int64_t>(offs.display_width);
+            int64_t dispW = dispWPtr ? *dispWPtr : 0;
 
             std::lock_guard<std::mutex> lock(st.mtx);
             if (engineFrame != g_lastMainViewEngineFrame) {
@@ -299,34 +305,48 @@ void ComputeHaltonJitter(uint32_t index, float& outX, float& outY) {
 
 bool InstallEngineHooks() {
     auto& st = State();
-    st.build_verified = VerifySinkingStarBuild(&st.pe_timestamp);
-    SS_LOG_INFO("VerifySinkingStarBuild: verified=%d timestamp=%u (expected=%u)",
-        st.build_verified ? 1 : 0, st.pe_timestamp, kExpectedPeTimestamp);
-    if (!st.build_verified) {
-        SS_LOG_WARN("Build mismatch; engine-specific RVA hooks skipped");
+    bool coreOk = ResolveEngineOffsets();
+    const auto& offs = Offsets();
+    st.build_verified = coreOk;
+    st.pe_timestamp = offs.pe_timestamp;
+    st.resolution_mode = offs.mode;
+    SS_LOG_INFO("InstallEngineHooks: core_ready=%d mode=%s timestamp=%u (expected=%u)",
+        coreOk ? 1 : 0, offs.mode.c_str(), offs.pe_timestamp, kExpectedPeTimestamp);
+    if (!coreOk) {
+        SS_LOG_WARN("Engine core offsets unresolved; running in transparent DXGI passthrough mode");
         return false;
     }
 
     bool ok1 = g_hookComputeGfx.Install(
-        ExePtr<void>(rva::kFnComputeGraphicsSettings),
+        ExePtrOrNull<void>(offs.fn_compute_graphics_settings),
         reinterpret_cast<void*>(&Detour_ComputeGraphicsSettings),
         reinterpret_cast<void**>(&g_origComputeGfx));
     bool ok2 = g_hookBindViewpoint.Install(
-        ExePtr<void>(rva::kFnPopulateBindViewpointC),
+        ExePtrOrNull<void>(offs.fn_populate_bind_viewpoint_c),
         reinterpret_cast<void*>(&Detour_PopulateBindViewpointC),
         reinterpret_cast<void**>(&g_origBindViewpoint));
-    bool ok3 = g_hookEvalCamera.Install(
-        ExePtr<void>(rva::kFnEvaluateCameraPose),
-        reinterpret_cast<void*>(&Detour_EvaluateCameraPose),
-        reinterpret_cast<void**>(&g_origEvalCamera));
+    bool ok3 = false;
+    if (offs.fn_evaluate_camera_pose) {
+        ok3 = g_hookEvalCamera.Install(
+            ExePtrOrNull<void>(offs.fn_evaluate_camera_pose),
+            reinterpret_cast<void*>(&Detour_EvaluateCameraPose),
+            reinterpret_cast<void**>(&g_origEvalCamera));
+    }
     bool ok4 = g_hookRenderFrame.Install(
-        ExePtr<void>(rva::kFnRenderFrame),
+        ExePtrOrNull<void>(offs.fn_render_frame),
         reinterpret_cast<void*>(&Detour_RenderFrame),
         reinterpret_cast<void**>(&g_origRenderFrame));
 
     SS_LOG_INFO("EngineHooks installed: compute_gfx=%d bind_vp=%d eval_cam=%d render_frame=%d",
         ok1 ? 1 : 0, ok2 ? 1 : 0, ok3 ? 1 : 0, ok4 ? 1 : 0);
-    return ok1 && ok2;
+    if (!ok1 || !ok2 || !ok4) {
+        SS_LOG_ERR("Core hook installation failed; uninstalling all hooks for safe passthrough");
+        UninstallEngineHooks();
+        st.build_verified = false;
+        st.resolution_mode = "fallback_passthrough";
+        return false;
+    }
+    return true;
 }
 
 void UninstallEngineHooks() {
@@ -355,9 +375,12 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
             }
         }
         if (needApplyIni) {
-            int64_t dispW = *ExePtr<int64_t>(rva::kDisplayWidth);
-            int64_t dispH = *ExePtr<int64_t>(rva::kDisplayHeight);
-            if (dispW <= 0 || dispH <= 0) { dispW = 3840; dispH = 2160; }
+            const auto& offs = Offsets();
+            auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+            auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+            int64_t dispW = dwPtr ? *dwPtr : 0;
+            int64_t dispH = dhPtr ? *dhPtr : 0;
+            if (dispW <= 0 || dispH <= 0) { dispW = 1920; dispH = 1080; }
 
             int32_t rw = iniCopy.render_w;
             int32_t rh = iniCopy.render_h;
@@ -422,8 +445,11 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
                 bool curF10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
                 bool curF11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
                 if (curF10 && !prevF10) {
-                    int64_t dispW = *ExePtr<int64_t>(rva::kDisplayWidth);
-                    int64_t dispH = *ExePtr<int64_t>(rva::kDisplayHeight);
+                    const auto& offs = Offsets();
+                    auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+                    auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+                    int64_t dispW = dwPtr ? *dwPtr : 0;
+                    int64_t dispH = dhPtr ? *dhPtr : 0;
                     std::lock_guard<std::mutex> lock(st.mtx);
                     if (st.upscaler.backend != UpscalerBackend::Off) {
                         lastActiveBackend = st.upscaler.backend;
@@ -452,8 +478,11 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
                         SS_LOG_INFO("Hotkey F10: Upscaler ON (backend=%d rt=%dx%d)", (int)st.upscaler.backend, rw, rh);
                     }
                 } else if (curF11 && !prevF11) {
-                    int64_t dispW = *ExePtr<int64_t>(rva::kDisplayWidth);
-                    int64_t dispH = *ExePtr<int64_t>(rva::kDisplayHeight);
+                    const auto& offs = Offsets();
+                    auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+                    auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+                    int64_t dispW = dwPtr ? *dwPtr : 0;
+                    int64_t dispH = dhPtr ? *dhPtr : 0;
                     std::lock_guard<std::mutex> lock(st.mtx);
                     UpscalerBackend nextB = UpscalerBackend::DLSS;
                     if (st.upscaler.backend == UpscalerBackend::DLSS) nextB = UpscalerBackend::FSR4;
@@ -520,41 +549,52 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
     }
 
     if (doSwitch) {
-        auto* activeGs = ExePtr<GraphicsSettings>(rva::kActiveGraphicsSettings);
-        uint8_t mode = (reqMode >= 1 && reqMode <= 4) ? static_cast<uint8_t>(reqMode) : static_cast<uint8_t>(activeGs->mode);
+        const auto& offs = Offsets();
+        auto* activeGs = ExePtrOrNull<GraphicsSettings>(offs.active_graphics_settings);
+        uint8_t mode = (reqMode >= 1 && reqMode <= 4) ? static_cast<uint8_t>(reqMode) : (activeGs ? static_cast<uint8_t>(activeGs->mode) : 4);
         if (mode < 1 || mode > 4) mode = 4;
 
-        int64_t msaaMode = (reqMsaa >= 0 && reqMsaa <= 2) ? reqMsaa : *ExePtr<int64_t>(rva::kMenuMsaaMode);
-        if (reqMsaa >= 0 && reqMsaa <= 2) {
-            *ExePtr<int64_t>(rva::kMenuMsaaMode) = reqMsaa;
+        auto* msaaPtr = ExePtrOrNull<int64_t>(offs.menu_msaa_mode);
+        int64_t msaaMode = (reqMsaa >= 0 && reqMsaa <= 2) ? reqMsaa : (msaaPtr ? *msaaPtr : 0);
+        if (reqMsaa >= 0 && reqMsaa <= 2 && msaaPtr) {
+            *msaaPtr = reqMsaa;
         }
 
-        int64_t dispW = *ExePtr<int64_t>(rva::kDisplayWidth);
-        int64_t dispH = *ExePtr<int64_t>(rva::kDisplayHeight);
-        auto* mainColor = ExePtr<ColorTarget>(rva::kMainColorTarget);
+        auto* dwPtr = ExePtrOrNull<int64_t>(offs.display_width);
+        auto* dhPtr = ExePtrOrNull<int64_t>(offs.display_height);
+        int64_t dispW = dwPtr ? *dwPtr : 0;
+        int64_t dispH = dhPtr ? *dhPtr : 0;
+        auto* mainColor = ExePtrOrNull<ColorTarget>(offs.main_color_target);
         int64_t curRtW = (mainColor && mainColor->resolved_texture) ? mainColor->resolved_texture->width : dispW;
         int64_t curRtH = (mainColor && mainColor->resolved_texture) ? mainColor->resolved_texture->height : dispH;
+        if (dispW <= 0) dispW = curRtW;
+        if (dispH <= 0) dispH = curRtH;
 
         int64_t targetW = curRtW;
         int64_t targetH = curRtH;
 
+        auto* resOvrPtr = ExePtrOrNull<int8_t>(offs.render_resolution_override);
+        auto* crwPtr = ExePtrOrNull<int64_t>(offs.custom_render_width);
+        auto* crhPtr = ExePtrOrNull<int64_t>(offs.custom_render_height);
         if (restoreNative) {
-            *ExePtr<int8_t>(rva::kRenderResolutionOverride) = int8_t(RenderResolution::DisplaySize);
+            if (resOvrPtr) *resOvrPtr = int8_t(RenderResolution::DisplaySize);
             targetW = dispW;
             targetH = dispH;
         } else if (reqW > 0 && reqH > 0) {
-            *ExePtr<int8_t>(rva::kRenderResolutionOverride) = int8_t(RenderResolution::CustomScreenshot);
-            *ExePtr<int64_t>(rva::kCustomRenderWidth) = reqW;
-            *ExePtr<int64_t>(rva::kCustomRenderHeight) = reqH;
+            if (resOvrPtr) *resOvrPtr = int8_t(RenderResolution::CustomScreenshot);
+            if (crwPtr) *crwPtr = reqW;
+            if (crhPtr) *crhPtr = reqH;
             targetW = reqW;
             targetH = reqH;
         }
 
         SS_LOG_INFO("MainThread calling switch_graphics_settings(rt=%lldx%lld, mode=%u, msaa=%lld)",
             (long long)targetW, (long long)targetH, (unsigned)mode, (long long)msaaMode);
-        auto fnSwitch = ExePtr<void>(rva::kFnSwitchGraphicsSettings);
-        reinterpret_cast<PfnSwitchGraphicsSettings>(fnSwitch)(
-            ExePtr<void>(rva::kContext3), targetW, targetH, mode, msaaMode);
+        auto fnSwitch = ExePtrOrNull<void>(offs.fn_switch_graphics_settings);
+        auto ctx3 = ExePtrOrNull<void>(offs.context3);
+        if (fnSwitch && ctx3 && targetW > 0 && targetH > 0) {
+            reinterpret_cast<PfnSwitchGraphicsSettings>(fnSwitch)(ctx3, targetW, targetH, mode, msaaMode);
+        }
 
         // Ensure MipLODBias auto calculation updates
         {
@@ -584,14 +624,17 @@ void ProcessPendingMainThreadCommands(ID3D12CommandQueue* /*queue*/) {
         }
     }
     if (doLoad && !lvlName.empty()) {
-        uint8_t* gpEm = *ExePtr<uint8_t*>(rva::kGameplayEntityManagerPtr);
-        if (gpEm) {
+        const auto& offs = Offsets();
+        auto* gpEmPtr = ExePtrOrNull<uint8_t*>(offs.gameplay_em_ptr);
+        uint8_t* gpEm = gpEmPtr ? *gpEmPtr : nullptr;
+        auto fnLoad = ExePtrOrNull<void>(offs.fn_load_level_wrapper);
+        auto ctx3 = ExePtrOrNull<void>(offs.context3);
+        if (gpEm && fnLoad && ctx3) {
             JaiString js = { static_cast<int64_t>(lvlName.size()), lvlName.c_str() };
             SS_LOG_INFO("MainThread calling load_level('%s')", lvlName.c_str());
-            auto fnLoad = ExePtr<void>(rva::kFnLoadLevelWrapper);
-            reinterpret_cast<PfnLoadLevelWrapper>(fnLoad)(ExePtr<void>(rva::kContext3), gpEm, &js);
+            reinterpret_cast<PfnLoadLevelWrapper>(fnLoad)(ctx3, gpEm, &js);
         } else {
-            SS_LOG_WARN("load_level skipped: gameplay Entity_Manager is null (still in menu?)");
+            SS_LOG_WARN("load_level skipped: gameplay Entity_Manager or load_level offset unavailable");
         }
         if (loadEv) SetEvent(loadEv);
     }

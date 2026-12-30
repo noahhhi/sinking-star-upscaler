@@ -104,6 +104,7 @@ inline bool LoadStartupIniConfig(HMODULE selfModule) {
             if (key == "enabled") cfg.enabled = ParseBoolStr(val, true);
             else if (key == "hotkeys_enabled") cfg.hotkeys_enabled = ParseBoolStr(val, true);
             else if (key == "apply_delay_frames") cfg.apply_delay_frames = std::max(5, std::atoi(val.c_str()));
+            else if (key == "ipc_tcp_port") cfg.ipc_tcp_port = std::max(0, std::atoi(val.c_str()));
         } else if (section == "graphics") {
             if (key == "preset") {
                 if (valL == "low" || valL == "1") cfg.gfx_mode = 1;
@@ -147,6 +148,8 @@ inline bool LoadStartupIniConfig(HMODULE selfModule) {
                 cfg.reactive_scale = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 8.0f);
             } else if (key == "depth_reactive_scale") {
                 cfg.depth_reactive_scale = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 12.0f);
+            } else if (key == "ffx_dll_path") {
+                cfg.ffx_dll_path = val;
             }
         } else if (section == "hotkeys") {
             if (key == "enabled") cfg.hotkeys_enabled = ParseBoolStr(val, true);
