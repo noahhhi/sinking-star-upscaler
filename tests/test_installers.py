@@ -48,6 +48,13 @@ shutil.copyfile(src, args[args.index("-o") + 1])
 PS_STUB = r'''
 param([string]$Installer, [string]$GameDir, [string]$Mode, [string]$Tag)
 $ErrorActionPreference = 'Stop'
+# A preflight in this very subprocess prevents negative tests from passing
+# merely because Windows PowerShell could not autoload its hashing cmdlet.
+$hashCommand = Get-Command Get-FileHash -ErrorAction Stop
+if ($hashCommand.ModuleName -ne 'Microsoft.PowerShell.Utility') {
+    throw "Unexpected Get-FileHash module: $($hashCommand.ModuleName)"
+}
+Write-Host "FIXTURE_HASH_READY: $($PSVersionTable.PSVersion) $($hashCommand.ModuleName)"
 function Invoke-RestMethod {
     param([string]$Uri, [switch]$UseBasicParsing)
     Add-Content -LiteralPath $env:FIXTURE_LOG -Value $Uri
@@ -107,6 +114,14 @@ class Fixture:
                    "--preset", "balanced_fsr4_q", "--release", tag]
             if mode == "uninstall": cmd += ["--uninstall"]
         else:
+            # PowerShell 7 -> Python -> Windows PowerShell may propagate PS7's
+            # module search path, breaking 5.1's built-in Utility autoload.
+            # Reset only this child environment, never the parent or registry.
+            # https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_psmodulepath?view=powershell-5.1
+            if os.name == "nt" and Path(PWSH).name.casefold() in ("powershell", "powershell.exe"):
+                for key in list(env):
+                    if key.casefold() == "psmodulepath":
+                        del env[key]
             cmd = [PWSH, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.ps),
                    str(installer or ROOT / "scripts/install.ps1"), str(self.game), mode, tag]
             if os.name != "nt":
@@ -114,6 +129,8 @@ class Fixture:
                 home = str(self.root / "ps-home")
                 env.update(HOME=home, XDG_CACHE_HOME=home + "/cache", XDG_CONFIG_HOME=home + "/config", XDG_DATA_HOME=home + "/data")
         result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+        if shell != "bash" and "FIXTURE_HASH_READY:" not in result.stdout:
+            raise AssertionError(f"PowerShell hash preflight failed:\n{result.stdout}\n{result.stderr}")
         if (result.returncode == 0) != success:
             raise AssertionError(f"{shell} {mode}: expected success={success}, got {result.returncode}\n{result.stdout}\n{result.stderr}")
         return result
@@ -131,13 +148,15 @@ class InstallerCases:
 
     def assert_rejected_unchanged(self):
         before = snapshot(self.f.game)
-        self.f.run(self.shell, success=False)
+        result = self.f.run(self.shell, success=False)
         self.assertEqual(snapshot(self.f.game), before)
+        return result
 
     def test_mismatch_is_fatal_before_any_game_mutation(self):
         self.seed_original()
         (self.f.assets / DLL).write_bytes(b"wrong bytes")
-        self.assert_rejected_unchanged()
+        result = self.assert_rejected_unchanged()
+        self.assertIn("SHA-256 mismatch for dxgi.dll!", result.stdout + result.stderr)
 
     def test_missing_manifest(self):
         self.seed_original()
@@ -237,7 +256,9 @@ class InstallerCases:
 
     def test_latest_pins_all_downloads_and_clean_uninstall(self):
         before = snapshot(self.f.game)
-        self.f.run(self.shell, tag="latest")
+        result = self.f.run(self.shell, tag="latest")
+        if self.shell != "bash":
+            print(next(line for line in result.stdout.splitlines() if "FIXTURE_HASH_READY:" in line))
         urls = self.f.log.read_text().splitlines()
         self.assertIn(f"https://github.com/{REPO}/releases/download/{TAG}/dxgi.dll", urls)
         self.assertIn(f"https://github.com/{REPO}/releases/download/{TAG}/SHA256SUMS.txt", urls)
