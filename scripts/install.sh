@@ -95,20 +95,88 @@ fi
 
 DXGI_TARGET="$TARGET_DIR/dxgi.dll"
 INI_TARGET="$TARGET_DIR/sinking_star_upscaler.ini"
-BACKUP_DXGI="$TARGET_DIR/dxgi.dll.sinking_star_mod.bak"
+LEGACY_BACKUP="$TARGET_DIR/dxgi.dll.sinking_star_mod.bak"
+STATE_DIR="$TARGET_DIR/.sinking-star-upscaler-install"
+STATE_FILE="$STATE_DIR/state"
+ORIGINAL_DLL="$STATE_DIR/original.dxgi.dll"
+ORIGINAL_INI="$STATE_DIR/original.ini"
+
+# Installation ownership is explicit, not inferred from an INI or a DLL name.
+# Never follow symlinks or overwrite a non-file at a managed path.
+check_file() {
+    local path="$1"
+    [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || err "Not a regular file: $path"
+}
+file_hash() { sha256sum -- "$1" | awk '{print tolower($1)}'; }
+maybe_hash() { if [[ -f "$1" ]]; then file_hash "$1"; else echo '-'; fi; }
+is_hash() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
+is_original_hash() { [[ "$1" == '-' ]] || is_hash "$1"; }
+
+check_file "$DXGI_TARGET"
+check_file "$INI_TARGET"
+check_file "$LEGACY_BACKUP"
+[[ ! -L "$STATE_DIR" && ( ! -e "$STATE_DIR" || -d "$STATE_DIR" ) ]] || err "Invalid installer state directory: $STATE_DIR"
+
+load_state() {
+    local lines=()
+    check_file "$STATE_FILE"
+    check_file "$ORIGINAL_DLL"
+    check_file "$ORIGINAL_INI"
+    [[ -f "$STATE_FILE" ]] || err "Incomplete installer state; preserve $STATE_DIR and recover manually."
+    mapfile -t lines < "$STATE_FILE"
+    [[ "${#lines[@]}" -eq 4 && "${lines[0]}" == installed_dll=* && "${lines[1]}" == installed_ini=* && "${lines[2]}" == original_dll=* && "${lines[3]}" == original_ini=* ]] || err "Invalid installer state; no files changed."
+    INSTALLED_DLL_SHA="${lines[0]#installed_dll=}"
+    INSTALLED_INI_SHA="${lines[1]#installed_ini=}"
+    ORIGINAL_DLL_SHA="${lines[2]#original_dll=}"
+    ORIGINAL_INI_SHA="${lines[3]#original_ini=}"
+    is_hash "$INSTALLED_DLL_SHA" && is_hash "$INSTALLED_INI_SHA" && is_original_hash "$ORIGINAL_DLL_SHA" && is_original_hash "$ORIGINAL_INI_SHA" || err "Invalid installer state hashes; no files changed."
+    [[ "$(maybe_hash "$DXGI_TARGET")" == "$INSTALLED_DLL_SHA" ]] || err "Installed dxgi.dll is missing or changed; refusing to overwrite or uninstall it."
+    [[ "$(maybe_hash "$ORIGINAL_DLL")" == "$ORIGINAL_DLL_SHA" && "$(maybe_hash "$ORIGINAL_INI")" == "$ORIGINAL_INI_SHA" ]] || err "Original backup missing or changed; no files changed."
+    # A left-over stage indicates interrupted work; keep its recovery files.
+    for name in next.dll next.ini next.state; do
+        [[ ! -e "$STATE_DIR/$name" && ! -L "$STATE_DIR/$name" ]] || err "Interrupted installer operation; preserve $STATE_DIR and recover manually."
+    done
+}
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    info "Uninstalling Order of the Sinking Star Upscaler Mod..."
-    [[ -f "$INI_TARGET" ]] && rm -f "$INI_TARGET" && ok "Removed sinking_star_upscaler.ini"
-    if [[ -f "$BACKUP_DXGI" ]]; then
-        mv -f "$BACKUP_DXGI" "$DXGI_TARGET"
-        ok "Restored pre-existing dxgi.dll from backup"
-    elif [[ -f "$DXGI_TARGET" ]]; then
-        rm -f "$DXGI_TARGET"
-        ok "Removed dxgi.dll"
+    if [[ ! -d "$STATE_DIR" ]]; then
+        warn "No recorded installation. Leaving all files untouched (including any legacy backup)."
+        exit 0
     fi
+    load_state
+    CURRENT_INI_SHA="$(maybe_hash "$INI_TARGET")"
+    # The game can update its INI. Preserve edited settings, and never silently
+    # replace them with an earlier config. If both versions exist, let the user
+    # choose how to reconcile them before retrying.
+    if [[ "$CURRENT_INI_SHA" != '-' && "$CURRENT_INI_SHA" != "$INSTALLED_INI_SHA" && "$ORIGINAL_INI_SHA" != '-' ]]; then
+        err "INI changed after installation; original INI is backed up in $STATE_DIR. Preserve your settings and reconcile manually before uninstalling."
+    fi
+    if [[ "$ORIGINAL_DLL_SHA" != '-' ]]; then
+        cp -- "$ORIGINAL_DLL" "$STATE_DIR/next.dll"
+        mv -f -- "$STATE_DIR/next.dll" "$DXGI_TARGET"
+        ok "Restored pre-existing dxgi.dll from verified backup"
+    else
+        rm -- "$DXGI_TARGET"
+        ok "Removed recorded dxgi.dll"
+    fi
+    if [[ "$ORIGINAL_INI_SHA" != '-' ]]; then
+        cp -- "$ORIGINAL_INI" "$STATE_DIR/next.ini"
+        mv -f -- "$STATE_DIR/next.ini" "$INI_TARGET"
+    elif [[ "$CURRENT_INI_SHA" == "$INSTALLED_INI_SHA" ]]; then
+        rm -- "$INI_TARGET"
+    elif [[ "$CURRENT_INI_SHA" != '-' ]]; then
+        warn "Preserved changed sinking_star_upscaler.ini."
+    fi
+    rm -f -- "$STATE_FILE" "$ORIGINAL_DLL" "$ORIGINAL_INI"
+    rmdir -- "$STATE_DIR" || warn "Retained nonempty state directory: $STATE_DIR"
     ok "Uninstall complete! (d3d12.dll, scskiller.cfg, and Proton saves were untouched.)"
     exit 0
+fi
+
+if [[ -d "$STATE_DIR" ]]; then
+    load_state
+elif [[ -e "$LEGACY_BACKUP" ]]; then
+    err "Legacy backup exists; reconcile it manually before installing. No files changed."
 fi
 
 # Detect Steam Deck vs generic Linux
@@ -126,40 +194,57 @@ if [[ "$PRESET" == "auto" ]]; then
     info "Auto-selected preset: $PRESET (Steam Deck=$IS_DECK)"
 fi
 
-if [[ -f "$DXGI_TARGET" && ! -f "$BACKUP_DXGI" && ! -f "$INI_TARGET" ]]; then
-    cp -f "$DXGI_TARGET" "$BACKUP_DXGI"
-    info "Backed up pre-existing dxgi.dll -> dxgi.dll.sinking_star_mod.bak"
+# Resolve latest once, so the DLL, checksum and preset all use one release tag.
+if [[ "$RELEASE_TAG" == 'latest' ]]; then
+    TAG_URL="https://github.com/$REPO/releases/tag/"
+    RESOLVED_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
+    [[ "$RESOLVED_URL" == "$TAG_URL"* ]] || err "Could not resolve latest release tag."
+    RELEASE_TAG="${RESOLVED_URL#"$TAG_URL"}"
 fi
-
-if [[ "$RELEASE_TAG" == "latest" ]]; then
-    DL_BASE="https://github.com/$REPO/releases/latest/download"
-else
-    DL_BASE="https://github.com/$REPO/releases/download/$RELEASE_TAG"
-fi
-RAW_BASE="https://raw.githubusercontent.com/$REPO/main"
+[[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]+$ && "$RELEASE_TAG" != '.' && "$RELEASE_TAG" != '..' ]] || err "Invalid release tag."
+[[ "$PRESET" =~ ^(steamdeck_fsr4_lite|balanced_fsr4_q|balanced_dlss45_m|ultra_iq_dlss45_m)$ ]] || err "Unknown preset: $PRESET"
+DL_BASE="https://github.com/$REPO/releases/download/$RELEASE_TAG"
+RAW_BASE="https://raw.githubusercontent.com/$REPO/$RELEASE_TAG"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf -- "$TMP_DIR"' EXIT
 
 info "Downloading dxgi.dll from $DL_BASE/dxgi.dll ..."
 curl -fsSL "$DL_BASE/dxgi.dll" -o "$TMP_DIR/dxgi.dll"
-
-if curl -fsSL "$DL_BASE/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
-    EXPECTED_SHA="$(awk '$2 ~ /(^|\/)dxgi\.dll$/ {print tolower($1); exit}' "$TMP_DIR/SHA256SUMS.txt" || true)"
-    if [[ -n "$EXPECTED_SHA" ]]; then
-        ACTUAL_SHA="$(sha256sum "$TMP_DIR/dxgi.dll" | awk '{print tolower($1)}')"
-        if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
-            err "SHA-256 mismatch for dxgi.dll! Expected $EXPECTED_SHA, got $ACTUAL_SHA"
-        fi
-        ok "Verified dxgi.dll SHA-256 (${ACTUAL_SHA:0:12}...)"
-    fi
-fi
+# Require exactly one well-formed checksum entry, never skip on failure.
+curl -fsSL "$DL_BASE/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
+EXPECTED_SHA="$(awk '{sub(/\r$/, ""); if ($2 ~ /^\*?(\.\/)?dxgi\.dll$/) {n++; h=tolower($1); valid=(NF==2)}} END {if(n==1 && valid) print h; else exit 1}' "$TMP_DIR/SHA256SUMS.txt")" || err "Missing or ambiguous dxgi.dll checksum."
+is_hash "$EXPECTED_SHA" || err "Invalid dxgi.dll SHA-256."
+ACTUAL_SHA="$(file_hash "$TMP_DIR/dxgi.dll")"
+[[ "$EXPECTED_SHA" == "$ACTUAL_SHA" ]] || err "SHA-256 mismatch for dxgi.dll! Expected $EXPECTED_SHA, got $ACTUAL_SHA"
+ok "Verified dxgi.dll SHA-256 (${ACTUAL_SHA:0:12}...)"
 
 info "Downloading preset '$PRESET' from $RAW_BASE/configs/presets/$PRESET.ini ..."
 curl -fsSL "$RAW_BASE/configs/presets/$PRESET.ini" -o "$TMP_DIR/sinking_star_upscaler.ini"
+[[ -s "$TMP_DIR/sinking_star_upscaler.ini" ]] || err "Empty preset."
+INI_SHA="$(file_hash "$TMP_DIR/sinking_star_upscaler.ini")"
 
-cp -f "$TMP_DIR/dxgi.dll" "$DXGI_TARGET"
-cp -f "$TMP_DIR/sinking_star_upscaler.ini" "$INI_TARGET"
+# Only mutate the game folder after ALL downloads and verification pass.
+# Retain the first original backups across upgrades; stage replacements on
+# the same filesystem. Incomplete state fails closed on the next invocation.
+if [[ -d "$STATE_DIR" ]]; then
+    load_state
+else
+    [[ ! -e "$LEGACY_BACKUP" ]] || err "Legacy backup exists; no files changed."
+    ORIGINAL_DLL_SHA="$(maybe_hash "$DXGI_TARGET")"
+    ORIGINAL_INI_SHA="$(maybe_hash "$INI_TARGET")"
+    mkdir -- "$STATE_DIR"
+    if [[ "$ORIGINAL_DLL_SHA" != '-' ]]; then cp -- "$DXGI_TARGET" "$ORIGINAL_DLL"; fi
+    if [[ "$ORIGINAL_INI_SHA" != '-' ]]; then cp -- "$INI_TARGET" "$ORIGINAL_INI"; fi
+    [[ "$(maybe_hash "$ORIGINAL_DLL")" == "$ORIGINAL_DLL_SHA" && "$(maybe_hash "$ORIGINAL_INI")" == "$ORIGINAL_INI_SHA" ]] || err "Original backup verification failed."
+fi
+cp -- "$TMP_DIR/dxgi.dll" "$STATE_DIR/next.dll"
+cp -- "$TMP_DIR/sinking_star_upscaler.ini" "$STATE_DIR/next.ini"
+printf 'installed_dll=%s\ninstalled_ini=%s\noriginal_dll=%s\noriginal_ini=%s\n' "$ACTUAL_SHA" "$INI_SHA" "$ORIGINAL_DLL_SHA" "$ORIGINAL_INI_SHA" > "$STATE_DIR/next.state"
+[[ "$(file_hash "$STATE_DIR/next.dll")" == "$ACTUAL_SHA" && "$(file_hash "$STATE_DIR/next.ini")" == "$INI_SHA" ]] || err "Staged file verification failed."
+mv -f -- "$STATE_DIR/next.dll" "$DXGI_TARGET"
+mv -f -- "$STATE_DIR/next.ini" "$INI_TARGET"
+mv -f -- "$STATE_DIR/next.state" "$STATE_FILE"
 
 if [[ -n "$FSR_DLL" && -f "$FSR_DLL" ]]; then
     cp -f "$FSR_DLL" "$TARGET_DIR/amd_fidelityfx_upscaler_dx12.dll"
