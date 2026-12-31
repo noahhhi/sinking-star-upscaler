@@ -1,0 +1,36 @@
+name: Installer regression
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/install.sh'
+      - 'scripts/install.ps1'
+      - 'tests/test_installers.py'
+      - '.github/workflows/installer-regression.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            powershell: pwsh
+          - os: windows-latest
+            powershell: powershell.exe
+          - os: windows-latest
+            powershell: pwsh
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      PWSH: ${{ matrix.powershell }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Offline installer regression tests
+        run: python -m unittest discover -s tests -p test_installers.py -v

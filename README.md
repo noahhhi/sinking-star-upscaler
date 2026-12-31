@@ -19,7 +19,7 @@ Optional preset / uninstall:
 # Choose a specific preset (balanced_dlss45_m | ultra_iq_dlss45_m | balanced_fsr4_q):
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.ps1))) -Preset ultra_iq_dlss45_m
 
-# Clean uninstall (restores any backed-up dxgi.dll):
+# Clean uninstall (restores verified originals for a recorded install):
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.ps1))) -Uninstall
 ```
 
@@ -37,6 +37,16 @@ Uninstall on SteamOS / Linux:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/noahhhi/sinking-star-upscaler/main/scripts/install.sh | bash -s -- --uninstall
 ```
+
+### Installer safety and rollback (Windows / SteamOS)
+
+- Both installers require a valid, unique `dxgi.dll` SHA-256 entry from the selected release's `SHA256SUMS.txt`. Missing manifest, missing/ambiguous entry, mismatch or failed preset download stops installation **before changing the game directory**. The DLL and preset are taken from the same resolved release tag (not `main`). This checks integrity against the published checksum; it is not a code-signing guarantee.
+- A successful install records the installed DLL/INI hashes and backs up existing files under `.sinking-star-upscaler-install/` in the game directory. Keep that directory; upgrades retain the first originals. Do not run multiple installers concurrently or edit the state manually.
+- Uninstall only handles a recorded, unchanged DLL. It restores the verified original backup or removes the owned proxy, and a second uninstall is a no-op. A missing/changed DLL, invalid state, interrupted operation or damaged backup stops safely. A changed INI is retained; if an original INI backup also exists, uninstall stops to let you preserve/reconcile both versions. Explicitly supplied FSR DLLs are not tracked or removed by uninstall, as before.
+- **Migrating v1.0.0 / manual installs:** older installers did not record ownership. The new uninstaller leaves these files untouched rather than guessing. If `dxgi.dll.sinking_star_mod.bak` exists, the new installer refuses to proceed until you reconcile it. Close the game, preserve copies of the current DLL, INI and backup outside the game directory, and verify which DLL is the old upscaler (compare its hash to the appropriate release's SHA256SUMS.txt). Only if you know the backup belongs to the previous proxy, restore it and archive the legacy backup before using the new installer. Do not delete an unknown proxy or backup. Without a legacy backup, unknown pre-existing files are backed up as originals, never assumed to be this mod.
+- Offline tests (dummy assets and temporary game directories only): `python3 -m unittest discover -s tests -p test_installers.py -v`. Set `PWSH` to the PowerShell executable if it is not on PATH; unavailable shells are explicitly skipped. No game launch or GPU needed.
+
+**中文提示：** 新脚本严格校验后才写入游戏目录；卸载只处理能确认属于本 Mod 的 DLL。旧版没有所有权记录，默认不删任何文件。请先备份并核实旧 DLL 与 `.bak` 的实际归属，再迁移。不要删除不认识的 DLL 或备份；已修改的 INI 会保留（若同时存在原始 INI 备份，会停止并提示人工处理）。
 
 ---
 
