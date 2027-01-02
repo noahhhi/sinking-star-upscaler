@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Quick live probe + full benchmark runner for Steam Deck OLED (SteamOS / Proton / VKD3D-Proton)."""
+import argparse
+from contextlib import contextmanager
 import json
 import os
 import shutil
+import signal
+import tempfile
 import socket
 import subprocess
 import sys
@@ -69,25 +73,119 @@ def launch_proton(log_path: Path, proton_log_path: Path, extra_env: dict | None 
     if extra_env:
         env.update(extra_env)
     f_out = open(proton_log_path, "w", encoding="utf-8", errors="ignore")
-    proc = subprocess.Popen(
-        [PROTON_BIN, "run", str(GAME_DIR / "sinking_star.exe"), "-no_vsync", "-fullscreen", "-graphics", "Quality"],
-        cwd=str(GAME_DIR),
-        env=env,
-        stdout=f_out,
-        stderr=subprocess.STDOUT,
-    )
+    try:
+        proc = subprocess.Popen(
+            [PROTON_BIN, "run", str(GAME_DIR / "sinking_star.exe"), "-no_vsync", "-fullscreen", "-graphics", "Quality"],
+            cwd=str(GAME_DIR),
+            env=env,
+            stdout=f_out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except BaseException:
+        f_out.close()
+        raise
     return proc, f_out
 
 
 def kill_game(proc):
-    subprocess.run(["pkill", "-f", "sinking_star.exe"], stderr=subprocess.DEVNULL)
-    if proc and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
+    # Kill only the process group created by launch_proton, not other games
+    # matching the same executable name.
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    # A Proton child may survive after the leader exits.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=5)
     time.sleep(1.5)
+
+
+@contextmanager
+def benchmark_lock(recovery_root):
+    """Serialize cooperating benchmark starts through restoration.
+
+    The lock file is persistent; closing the handle (including process
+    termination) releases its OS lock. Never unlink the lock file while
+    another process might have it open. Recovery snapshots are separate.
+    """
+    recovery_root.mkdir(parents=True, exist_ok=True)
+    with (recovery_root / "benchmark.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                # Windows is used by the offline fixture suite.
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Benchmark lock unavailable; another benchmark may be running.") from exc
+        yield
+
+
+@contextmanager
+def preserve_files(paths, recovery_root):
+    """Snapshot exactly this run's files before touching any of them.
+
+    Keep an on-disk recovery directory if restoration fails or the process
+    is killed; a later run must never reuse an earlier settings backup.
+    """
+    paths = [Path(p) for p in paths]
+    for path in paths:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError(f"Not a regular file: {path}")
+    recovery_root.mkdir(parents=True, exist_ok=True)
+    recovery = Path(tempfile.mkdtemp(prefix="recovery-", dir=recovery_root))
+    records = []
+    try:
+        for i, path in enumerate(paths):
+            backup = recovery / str(i) if path.exists() else None
+            if backup is not None:
+                shutil.copy2(path, backup)
+            records.append((path, backup))
+        (recovery / "files.json").write_text(json.dumps([
+            {"path": str(path), "backup": backup.name if backup else None}
+            for path, backup in records], indent=2), encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(recovery)
+        raise
+    print(f"Benchmark recovery snapshot: {recovery}", flush=True)
+    try:
+        yield
+    finally:
+        failures = []
+        for path, backup in records:
+            try:
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    raise RuntimeError(f"Unexpected non-regular target: {path}")
+                if backup:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    # Atomic same-directory replacement, also on other filesystems.
+                    fd, temp = tempfile.mkstemp(prefix=".sinking-star-bench-", dir=path.parent)
+                    os.close(fd)
+                    try:
+                        shutil.copy2(backup, temp)
+                        os.replace(temp, path)
+                    finally:
+                        Path(temp).unlink(missing_ok=True)
+                else:
+                    path.unlink(missing_ok=True)
+            except Exception as exc:
+                failures.append(f"{path}: {exc}")
+        if failures:
+            raise RuntimeError(f"Rollback incomplete; preserve {recovery}: " + "; ".join(failures))
+        shutil.rmtree(recovery)
 
 
 def wait_frames(min_delta: int = 30, timeout: float = 65.0) -> dict | None:
@@ -153,16 +251,47 @@ def print_row(name: str, pr: dict, hw: dict):
     )
 
 
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else "bench"
-    out_root = PROJ_DIR / "runs" / "steamdeck_v1"
-    out_root.mkdir(parents=True, exist_ok=True)
-    backup_dir = PROJ_DIR / "runs" / "steamdeck_backup"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    bak_file = backup_dir / "settings.menu_state.orig"
-    if SAVE_SETTINGS.exists() and not bak_file.exists():
-        shutil.copy2(SAVE_SETTINGS, bak_file)
+def main(argv=None):
+    global GAME_DIR, COMPAT_DATA, SAVE_SETTINGS
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", choices=("bench", "probe"), default="bench")
+    parser.add_argument("--game-dir", type=Path, default=GAME_DIR)
+    parser.add_argument("--compat-data", type=Path, default=Path(COMPAT_DATA))
+    args = parser.parse_args(argv)
+    GAME_DIR = args.game_dir.resolve()
+    COMPAT_DATA = str(args.compat_data.resolve())
+    SAVE_SETTINGS = Path(COMPAT_DATA) / "pfx/drive_c/users/steamuser/Saved Games/Order of the Sinking Star/settings.menu_state"
+    if not (GAME_DIR / "sinking_star.exe").is_file():
+        raise RuntimeError(f"Invalid game directory: {GAME_DIR}")
+    if not Path(COMPAT_DATA).is_dir():
+        raise RuntimeError(f"Invalid Proton compatdata directory: {COMPAT_DATA}")
+    recovery_root = PROJ_DIR / "runs" / "steamdeck_backup"
+    with benchmark_lock(recovery_root):
+        # Refuse an already running game instead of killing it. The user must
+        # also avoid starting the game, Steam verification or an installer while
+        # this temporary overlay is active.
+        game_check = subprocess.run(["pgrep", "-f", r"(^|[/\\])sinking_star\.exe([[:space:]]|$)"],
+                                    capture_output=True)
+        if game_check.returncode == 0:
+            raise RuntimeError("Close the running game before benchmarking.")
+        if game_check.returncode != 1:
+            raise RuntimeError("Could not check for a running game; refusing to benchmark.")
+        out_root = PROJ_DIR / "runs" / "steamdeck_v1"
+        out_root.mkdir(parents=True, exist_ok=True)
+        # Existing snapshots imply an interrupted run. Do not mask it with a
+        # new run; the files.json records the exact paths and absent files.
+        if recovery_root.exists() and any(recovery_root.glob("recovery-*")):
+            raise RuntimeError(f"Unfinished benchmark recovery in {recovery_root}; restore it first.")
+        with preserve_files([
+            GAME_DIR / "dxgi.dll",
+            GAME_DIR / "amd_fidelityfx_upscaler_dx12.dll",
+            GAME_DIR / "sinking_star_upscaler.ini",
+            SAVE_SETTINGS,
+        ], recovery_root):
+            return run_benchmark(args.mode, out_root)
 
+
+def run_benchmark(mode, out_root):
     shutil.copy2(PROJ_DIR / "build/dxgi.dll", GAME_DIR / "dxgi.dll")
     ini_dest = GAME_DIR / "sinking_star_upscaler.ini"
 
@@ -300,13 +429,16 @@ def main():
     finally:
         kill_game(proc2)
         f_out2.close()
-        if bak_file.exists():
-            shutil.copy2(bak_file, SAVE_SETTINGS)
 
     (out_root / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"\nSaved complete Steam Deck results to {out_root / 'results.json'}", flush=True)
     return 0
 
 
+def interrupt_on_term(signum, frame):
+    raise KeyboardInterrupt("Benchmark terminated")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt_on_term)
     sys.exit(main())

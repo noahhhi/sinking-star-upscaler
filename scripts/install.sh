@@ -43,7 +43,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 find_game_dir() {
-    if [[ -n "$GAME_DIR" && -f "$GAME_DIR/sinking_star.exe" ]]; then
+    if [[ -n "$GAME_DIR" ]]; then
+        [[ -f "$GAME_DIR/sinking_star.exe" ]] || return 1
         echo "$GAME_DIR"
         return 0
     fi
@@ -130,7 +131,10 @@ load_state() {
     ORIGINAL_DLL_SHA="${lines[2]#original_dll=}"
     ORIGINAL_INI_SHA="${lines[3]#original_ini=}"
     is_hash "$INSTALLED_DLL_SHA" && is_hash "$INSTALLED_INI_SHA" && is_original_hash "$ORIGINAL_DLL_SHA" && is_original_hash "$ORIGINAL_INI_SHA" || err "Invalid installer state hashes; no files changed."
-    [[ "$(maybe_hash "$DXGI_TARGET")" == "$INSTALLED_DLL_SHA" ]] || err "Installed dxgi.dll is missing or changed; refusing to overwrite or uninstall it."
+    CURRENT_DLL_SHA="$(maybe_hash "$DXGI_TARGET")"
+    # Steam verification or manual removal may leave the original or no proxy.
+    # Recover those two known states; never overwrite an unknown replacement.
+    [[ "$CURRENT_DLL_SHA" == "$INSTALLED_DLL_SHA" || "$CURRENT_DLL_SHA" == "$ORIGINAL_DLL_SHA" || "$CURRENT_DLL_SHA" == '-' ]] || err "Installed dxgi.dll is changed; refusing to overwrite or uninstall an unknown replacement."
     [[ "$(maybe_hash "$ORIGINAL_DLL")" == "$ORIGINAL_DLL_SHA" && "$(maybe_hash "$ORIGINAL_INI")" == "$ORIGINAL_INI_SHA" ]] || err "Original backup missing or changed; no files changed."
     # A left-over stage indicates interrupted work; keep its recovery files.
     for name in next.dll next.ini next.state; do
@@ -156,7 +160,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
         mv -f -- "$STATE_DIR/next.dll" "$DXGI_TARGET"
         ok "Restored pre-existing dxgi.dll from verified backup"
     else
-        rm -- "$DXGI_TARGET"
+        rm -f -- "$DXGI_TARGET"
         ok "Removed recorded dxgi.dll"
     fi
     if [[ "$ORIGINAL_INI_SHA" != '-' ]]; then
@@ -177,6 +181,13 @@ if [[ -d "$STATE_DIR" ]]; then
     load_state
 elif [[ -e "$LEGACY_BACKUP" ]]; then
     err "Legacy backup exists; reconcile it manually before installing. No files changed."
+fi
+
+# A normal one-click reinstall retains the user's existing configuration.
+# Explicit --preset remains an intentional config replacement.
+KEEP_EXISTING_INI=0
+if [[ "$PRESET" == auto && -d "$STATE_DIR" && -f "$INI_TARGET" ]]; then
+    KEEP_EXISTING_INI=1
 fi
 
 # Detect Steam Deck vs generic Linux
@@ -239,9 +250,18 @@ else
     [[ "$(maybe_hash "$ORIGINAL_DLL")" == "$ORIGINAL_DLL_SHA" && "$(maybe_hash "$ORIGINAL_INI")" == "$ORIGINAL_INI_SHA" ]] || err "Original backup verification failed."
 fi
 cp -- "$TMP_DIR/dxgi.dll" "$STATE_DIR/next.dll"
-cp -- "$TMP_DIR/sinking_star_upscaler.ini" "$STATE_DIR/next.ini"
+if [[ "$KEEP_EXISTING_INI" -eq 1 ]]; then
+    # Keep the recorded installer hash (not the edited config's hash), so
+    # uninstall does not mistake the user's custom settings for our preset.
+    cp -- "$INI_TARGET" "$STATE_DIR/next.ini"
+    STAGED_INI_SHA="$(file_hash "$INI_TARGET")"
+    INI_SHA="$INSTALLED_INI_SHA"
+else
+    cp -- "$TMP_DIR/sinking_star_upscaler.ini" "$STATE_DIR/next.ini"
+    STAGED_INI_SHA="$INI_SHA"
+fi
 printf 'installed_dll=%s\ninstalled_ini=%s\noriginal_dll=%s\noriginal_ini=%s\n' "$ACTUAL_SHA" "$INI_SHA" "$ORIGINAL_DLL_SHA" "$ORIGINAL_INI_SHA" > "$STATE_DIR/next.state"
-[[ "$(file_hash "$STATE_DIR/next.dll")" == "$ACTUAL_SHA" && "$(file_hash "$STATE_DIR/next.ini")" == "$INI_SHA" ]] || err "Staged file verification failed."
+[[ "$(file_hash "$STATE_DIR/next.dll")" == "$ACTUAL_SHA" && "$(file_hash "$STATE_DIR/next.ini")" == "$STAGED_INI_SHA" ]] || err "Staged file verification failed."
 mv -f -- "$STATE_DIR/next.dll" "$DXGI_TARGET"
 mv -f -- "$STATE_DIR/next.ini" "$INI_TARGET"
 mv -f -- "$STATE_DIR/next.state" "$STATE_FILE"

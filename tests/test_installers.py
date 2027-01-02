@@ -46,7 +46,7 @@ if not src.is_file(): sys.exit(22)
 shutil.copyfile(src, args[args.index("-o") + 1])
 '''
 PS_STUB = r'''
-param([string]$Installer, [string]$GameDir, [string]$Mode, [string]$Tag)
+param([string]$Installer, [string]$GameDir, [string]$Mode, [string]$Tag, [string]$Preset)
 $ErrorActionPreference = 'Stop'
 # A preflight in this very subprocess prevents negative tests from passing
 # merely because Windows PowerShell could not autoload its hashing cmdlet.
@@ -55,6 +55,7 @@ if ($hashCommand.ModuleName -ne 'Microsoft.PowerShell.Utility') {
     throw "Unexpected Get-FileHash module: $($hashCommand.ModuleName)"
 }
 Write-Host "FIXTURE_HASH_READY: $($PSVersionTable.PSVersion) $($hashCommand.ModuleName)"
+function Get-CimInstance { param([string]$ClassName) return @{Name = 'Fixture GPU'} }
 function Invoke-RestMethod {
     param([string]$Uri, [switch]$UseBasicParsing)
     Add-Content -LiteralPath $env:FIXTURE_LOG -Value $Uri
@@ -71,7 +72,7 @@ function Invoke-WebRequest {
     Copy-Item -LiteralPath (Join-Path $env:FIXTURE_DIR $name) -Destination $OutFile -ErrorAction Stop
 }
 if ($Mode -eq 'uninstall') { & $Installer -GameDir $GameDir -Uninstall }
-else { & $Installer -GameDir $GameDir -Preset balanced_fsr4_q -ReleaseTag $Tag }
+else { & $Installer -GameDir $GameDir -Preset $Preset -ReleaseTag $Tag }
 '''
 
 
@@ -106,12 +107,12 @@ class Fixture:
         (self.assets / "preset.ini").write_bytes(ini)
         (self.assets / "SHA256SUMS.txt").write_bytes((hashlib.sha256(dll).hexdigest() + "  dxgi.dll\r\n").encode())
 
-    def run(self, shell, mode="install", *, tag=TAG, success=True, installer=None):
+    def run(self, shell, mode="install", *, tag=TAG, success=True, installer=None, preset="balanced_fsr4_q", game=None):
         env = dict(os.environ, FIXTURE_DIR=str(self.assets), FIXTURE_LOG=str(self.log),
                    PATH=str(self.bin) + os.pathsep + os.environ["PATH"], POWERSHELL_TELEMETRY_OPTOUT="1")
         if shell == "bash":
-            cmd = [BASH, str(installer or ROOT / "scripts/install.sh"), "--game-dir", str(self.game),
-                   "--preset", "balanced_fsr4_q", "--release", tag]
+            cmd = [BASH, str(installer or ROOT / "scripts/install.sh"), "--game-dir", str(game or self.game),
+                   "--preset", preset, "--release", tag]
             if mode == "uninstall": cmd += ["--uninstall"]
         else:
             # PowerShell 7 -> Python -> Windows PowerShell may propagate PS7's
@@ -123,7 +124,7 @@ class Fixture:
                     if key.casefold() == "psmodulepath":
                         del env[key]
             cmd = [PWSH, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.ps),
-                   str(installer or ROOT / "scripts/install.ps1"), str(self.game), mode, tag]
+                   str(installer or ROOT / "scripts/install.ps1"), str(game or self.game), mode, tag, preset]
             if os.name != "nt":
                 # Run in a writable disposable home, including in read-only sandboxes.
                 home = str(self.root / "ps-home")
@@ -218,6 +219,64 @@ class InstallerCases:
         self.assertEqual((self.f.game / DLL).read_bytes(), b"new release 2")
         self.f.run(self.shell, "uninstall")
         self.assertEqual(snapshot(self.f.game), before)
+
+    def test_game_update_preserves_overlay_and_uninstall(self):
+        self.seed_original()
+        self.f.run(self.shell)
+        (self.f.game / "sinking_star.exe").write_bytes(b"updated executable")
+        (self.f.game / "shaders.package").write_bytes(b"updated shader archive")
+        self.assertEqual((self.f.game / DLL).read_bytes(), NEW_DLL)
+        self.f.run(self.shell, "uninstall")
+        self.assertEqual((self.f.game / DLL).read_bytes(), OLD_DLL)
+        self.assertEqual((self.f.game / "sinking_star.exe").read_bytes(), b"updated executable")
+        self.assertEqual((self.f.game / "shaders.package").read_bytes(), b"updated shader archive")
+
+    def test_reinstall_after_missing_proxy_retains_user_ini(self):
+        self.f.run(self.shell)
+        edited = b"[mod]\nquality=custom\n"
+        (self.f.game / INI).write_bytes(edited)
+        (self.f.game / DLL).unlink()
+        self.f.set_release(b"new release 2", b"[mod]\nquality=2\n")
+        self.f.run(self.shell, preset="auto")
+        self.assertEqual((self.f.game / DLL).read_bytes(), b"new release 2")
+        self.assertEqual((self.f.game / INI).read_bytes(), edited)
+        self.f.run(self.shell, "uninstall")
+        self.assertFalse((self.f.game / DLL).exists())
+        self.assertEqual((self.f.game / INI).read_bytes(), edited)
+
+    def test_steam_restored_exact_original_then_reinstall(self):
+        self.seed_original()
+        original = snapshot(self.f.game)
+        self.f.run(self.shell)
+        (self.f.game / DLL).write_bytes(OLD_DLL)
+        self.f.run(self.shell)
+        self.assertEqual((self.f.game / DLL).read_bytes(), NEW_DLL)
+        self.f.run(self.shell, "uninstall")
+        self.assertEqual(snapshot(self.f.game), original)
+
+    def test_uninstall_with_missing_proxy_or_already_restored_original(self):
+        for original in (None, OLD_DLL):
+            with self.subTest(original=original):
+                if original:
+                    (self.f.game / DLL).write_bytes(original)
+                before = snapshot(self.f.game)
+                self.f.run(self.shell)
+                if original:
+                    (self.f.game / DLL).write_bytes(original)
+                else:
+                    (self.f.game / DLL).unlink()
+                self.f.run(self.shell, "uninstall")
+                self.assertEqual(snapshot(self.f.game), before)
+                self.f.run(self.shell, "uninstall")
+                self.assertEqual(snapshot(self.f.game), before)
+
+    def test_explicit_wrong_directory_never_autodetects(self):
+        before = snapshot(self.f.game)
+        wrong = self.f.root / "not the game"
+        wrong.mkdir()
+        self.f.run(self.shell, game=wrong, success=False)
+        self.assertEqual(snapshot(self.f.game), before)
+        self.assertEqual(snapshot(wrong), {})
 
     def test_modified_proxy_is_not_overwritten_or_uninstalled(self):
         self.seed_original()

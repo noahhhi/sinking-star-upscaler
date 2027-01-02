@@ -31,8 +31,11 @@ function Write-Warn($msg) { Write-Host "[SinkingStar-Mod] $msg" -ForegroundColor
 
 function Find-GameDirectory {
     param([string]$ExplicitDir)
-    if ($ExplicitDir -and (Test-Path (Join-Path $ExplicitDir "sinking_star.exe"))) {
-        return (Resolve-Path $ExplicitDir).Path
+    if ($ExplicitDir) {
+        if (-not (Test-Path -LiteralPath (Join-Path $ExplicitDir "sinking_star.exe") -PathType Leaf)) {
+            throw "Invalid explicit game directory: '$ExplicitDir' (sinking_star.exe not found)."
+        }
+        return (Resolve-Path -LiteralPath $ExplicitDir).Path
     }
 
     $candidates = [System.Collections.Generic.List[string]]::new()
@@ -150,7 +153,10 @@ function Read-InstallState {
         OriginalDll = $lines[2].Substring(13)
         OriginalIni = $lines[3].Substring(13)
     }
-    if ((Get-MaybeSha $dxgiTarget) -ne $state.InstalledDll) { throw "Installed dxgi.dll is missing or changed; refusing to overwrite or uninstall it." }
+    $currentDllSha = Get-MaybeSha $dxgiTarget
+    if ($currentDllSha -notin @($state.InstalledDll, $state.OriginalDll, '-')) {
+        throw "Installed dxgi.dll is changed; refusing to overwrite or uninstall an unknown replacement."
+    }
     if ((Get-MaybeSha $originalDll) -ne $state.OriginalDll -or (Get-MaybeSha $originalIni) -ne $state.OriginalIni) { throw "Original backup missing or changed; no files changed." }
     foreach ($path in @($nextDll, $nextIni, $nextState)) {
         if (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue) { throw "Interrupted installer operation; preserve $stateDir and recover manually." }
@@ -174,7 +180,7 @@ if ($Uninstall) {
         Move-Item -LiteralPath $nextDll -Destination $dxgiTarget -Force
         Write-Ok "Restored pre-existing dxgi.dll from verified backup"
     } else {
-        Remove-Item -LiteralPath $dxgiTarget -Force
+        if (Test-Path -LiteralPath $dxgiTarget) { Remove-Item -LiteralPath $dxgiTarget -Force }
         Write-Ok "Removed recorded dxgi.dll"
     }
     if ($state.OriginalIni -ne '-') {
@@ -200,6 +206,8 @@ if (Test-Path -LiteralPath $stateDir -PathType Container) {
     throw "Legacy backup exists; reconcile it manually before installing. No files changed."
 }
 
+# Normal one-click reinstalls retain the existing user configuration.
+$keepExistingIni = ($Preset -eq 'auto' -and (Test-Path -LiteralPath $stateDir -PathType Container) -and (Test-Path -LiteralPath $iniTarget -PathType Leaf))
 if ($Preset -eq "auto") {
     $Preset = Detect-RecommendedPreset
     Write-Info "Auto-selected preset for your GPU: $Preset"
@@ -254,10 +262,18 @@ try {
         if ((Get-MaybeSha $originalDll) -ne $originalDllSha -or (Get-MaybeSha $originalIni) -ne $originalIniSha) { throw "Original backup verification failed." }
     }
     Copy-Item -LiteralPath $tmpDxgi -Destination $nextDll
-    Copy-Item -LiteralPath $tmpIni -Destination $nextIni
+    if ($keepExistingIni) {
+        Copy-Item -LiteralPath $iniTarget -Destination $nextIni
+        $stagedIniSha = Get-Sha $iniTarget
+        # Keep the recorded preset hash, not an edited config's hash.
+        $iniSha = $state.InstalledIni
+    } else {
+        Copy-Item -LiteralPath $tmpIni -Destination $nextIni
+        $stagedIniSha = $iniSha
+    }
     # Same four LF-terminated lines as the Bash installer, without BOM.
     [IO.File]::WriteAllText($nextState, "installed_dll=$actual`ninstalled_ini=$iniSha`noriginal_dll=$originalDllSha`noriginal_ini=$originalIniSha`n")
-    if ((Get-Sha $nextDll) -ne $actual -or (Get-Sha $nextIni) -ne $iniSha) { throw "Staged file verification failed." }
+    if ((Get-Sha $nextDll) -ne $actual -or (Get-Sha $nextIni) -ne $stagedIniSha) { throw "Staged file verification failed." }
     Move-Item -LiteralPath $nextDll -Destination $dxgiTarget -Force
     Move-Item -LiteralPath $nextIni -Destination $iniTarget -Force
     Move-Item -LiteralPath $nextState -Destination $stateFile -Force
