@@ -111,6 +111,30 @@ def kill_game(proc):
 
 
 @contextmanager
+def benchmark_lock(recovery_root):
+    """Serialize cooperating benchmark starts through restoration.
+
+    The lock file is persistent; closing the handle (including process
+    termination) releases its OS lock. Never unlink the lock file while
+    another process might have it open. Recovery snapshots are separate.
+    """
+    recovery_root.mkdir(parents=True, exist_ok=True)
+    with (recovery_root / "benchmark.lock").open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                # Windows is used by the offline fixture suite.
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Benchmark lock unavailable; another benchmark may be running.") from exc
+        yield
+
+
+@contextmanager
 def preserve_files(paths, recovery_root):
     """Snapshot exactly this run's files before touching any of them.
 
@@ -241,29 +265,30 @@ def main(argv=None):
         raise RuntimeError(f"Invalid game directory: {GAME_DIR}")
     if not Path(COMPAT_DATA).is_dir():
         raise RuntimeError(f"Invalid Proton compatdata directory: {COMPAT_DATA}")
-    # Refuse an already running game instead of killing it. The user must
-    # also avoid starting the game, Steam verification or an installer while
-    # this temporary overlay is active.
-    game_check = subprocess.run(["pgrep", "-f", r"(^|[/\\])sinking_star\.exe([[:space:]]|$)"],
-                                capture_output=True)
-    if game_check.returncode == 0:
-        raise RuntimeError("Close the running game before benchmarking.")
-    if game_check.returncode != 1:
-        raise RuntimeError("Could not check for a running game; refusing to benchmark.")
-    out_root = PROJ_DIR / "runs" / "steamdeck_v1"
-    out_root.mkdir(parents=True, exist_ok=True)
     recovery_root = PROJ_DIR / "runs" / "steamdeck_backup"
-    # Existing snapshots imply an interrupted run. Do not mask it with a
-    # new run; the files.json records the exact paths and absent files.
-    if recovery_root.exists() and any(recovery_root.glob("recovery-*")):
-        raise RuntimeError(f"Unfinished benchmark recovery in {recovery_root}; restore it first.")
-    with preserve_files([
-        GAME_DIR / "dxgi.dll",
-        GAME_DIR / "amd_fidelityfx_upscaler_dx12.dll",
-        GAME_DIR / "sinking_star_upscaler.ini",
-        SAVE_SETTINGS,
-    ], recovery_root):
-        return run_benchmark(args.mode, out_root)
+    with benchmark_lock(recovery_root):
+        # Refuse an already running game instead of killing it. The user must
+        # also avoid starting the game, Steam verification or an installer while
+        # this temporary overlay is active.
+        game_check = subprocess.run(["pgrep", "-f", r"(^|[/\\])sinking_star\.exe([[:space:]]|$)"],
+                                    capture_output=True)
+        if game_check.returncode == 0:
+            raise RuntimeError("Close the running game before benchmarking.")
+        if game_check.returncode != 1:
+            raise RuntimeError("Could not check for a running game; refusing to benchmark.")
+        out_root = PROJ_DIR / "runs" / "steamdeck_v1"
+        out_root.mkdir(parents=True, exist_ok=True)
+        # Existing snapshots imply an interrupted run. Do not mask it with a
+        # new run; the files.json records the exact paths and absent files.
+        if recovery_root.exists() and any(recovery_root.glob("recovery-*")):
+            raise RuntimeError(f"Unfinished benchmark recovery in {recovery_root}; restore it first.")
+        with preserve_files([
+            GAME_DIR / "dxgi.dll",
+            GAME_DIR / "amd_fidelityfx_upscaler_dx12.dll",
+            GAME_DIR / "sinking_star_upscaler.ini",
+            SAVE_SETTINGS,
+        ], recovery_root):
+            return run_benchmark(args.mode, out_root)
 
 
 def run_benchmark(mode, out_root):

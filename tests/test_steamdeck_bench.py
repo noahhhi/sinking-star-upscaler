@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
@@ -153,6 +154,64 @@ class BenchmarkRollback(unittest.TestCase):
         records = json.loads((recovery / "files.json").read_text())
         self.assertEqual(Path(records[0]["path"]), self.proxy)
         self.assertEqual((recovery / records[0]["backup"]).read_bytes(), b"previous 0")
+
+    def test_second_start_refuses_before_snapshot_and_lock_releases(self):
+        before = self.snap()
+        checks = 0
+
+        def game_check(*args, **kwargs):
+            nonlocal checks
+            checks += 1
+            if checks == 1:
+                # Interleave a second start after the first entered main(),
+                # but before any snapshot exists. A recovery-directory check
+                # alone cannot distinguish these two starters.
+                self.assertEqual(list(self.recovery.glob("recovery-*")), [])
+                with self.assertRaisesRegex(RuntimeError, "Benchmark lock"):
+                    bench.main(["probe"])
+                self.assertEqual(self.snap(), before)
+            return subprocess.CompletedProcess([], 1)
+
+        with patch.object(bench.subprocess, "run", side_effect=game_check), \
+             patch.object(bench, "launch_proton", side_effect=self.launch) as launch, \
+             patch.object(bench, "wait_frames", return_value=None):
+            self.assertEqual(bench.main(["probe"]), 0)
+            self.verify(before)
+            self.assertEqual(bench.main(["probe"]), 0)
+            self.verify(before)
+        self.assertEqual(checks, 2)
+        self.assertEqual(launch.call_count, 2)
+
+    def test_abrupt_lock_holder_exit_releases_lock_but_keeps_recovery(self):
+        before = self.snap()
+        # A child holds the real OS lock and leaves an incomplete journal,
+        # like a killed benchmark. No real game or Proton process is started.
+        code = """
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("bench", sys.argv[1])
+b = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(b)
+with b.benchmark_lock(pathlib.Path(sys.argv[2])):
+    (pathlib.Path(sys.argv[2]) / "recovery-interrupted").mkdir()
+    print("locked", flush=True)
+    sys.stdin.buffer.read()
+"""
+        child = subprocess.Popen(
+            [sys.executable, "-c", code, str(spec.origin), str(self.recovery)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "locked")
+            with self.assertRaisesRegex(RuntimeError, "Benchmark lock"):
+                bench.main(["probe"])
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+        with self.assertRaisesRegex(RuntimeError, "Unfinished benchmark recovery"):
+            bench.main(["probe"])
+        self.assertEqual(self.snap(), before)
+        self.assertTrue((self.recovery / "recovery-interrupted").is_dir())
 
     def test_running_game_refuses_before_mutation(self):
         before = self.snap()
